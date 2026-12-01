@@ -559,3 +559,47 @@ TEST_CASE("write_fold_archive preserves PSRFITS unset '*' numeric placeholders",
     CHECK(table.subint.value("SIGNINT") == "*");
     CHECK(table.subint.value("NCH_STRT") == "*");
 }
+
+TEST_CASE("usable_toa_range bounds valid windows and detects short streams",
+          "[cutout]") {
+    const BurstFixture fixture;
+    const auto band  = fixture_band(fixture, true);
+    const auto total = static_cast<std::uint64_t>(fixture.nrows) *
+                       static_cast<std::uint64_t>(BurstFixture::kNsblk);
+    const auto need  = pf::required_input_samples(128U, band);
+    REQUIRE(need < total);
+
+    // Too short to fit window + dispersion sweep.
+    CHECK_FALSE(pf::usable_toa_range(fixture_start(), BurstFixture::kObsFreq,
+                                     128U, band, need - 1U)
+                    .has_value());
+
+    const auto range = pf::usable_toa_range(
+        fixture_start(), band.frequencies.back(), 128U, band, total);
+    REQUIRE(range.has_value());
+    const auto w_first =
+        pf::centred_window(fixture_start(), range->earliest,
+                           band.frequencies.back(), 128U, 32U, band);
+    const auto w_last =
+        pf::centred_window(fixture_start(), range->latest,
+                           band.frequencies.back(), 128U, 32U, band);
+    CHECK(w_first.first == 0U);
+    CHECK(w_last.first == total - need);
+    CHECK_NOTHROW(pf::check_window(w_first, band, total));
+    CHECK_NOTHROW(pf::check_window(w_last, band, total));
+}
+
+TEST_CASE("cutout ignores input POLYCO HDU and matches plain input",
+          "[cutout][fits]") {
+    const TempDir dir;
+    const BurstFixture fixture;
+    fixture.write(dir / "plain.sf", 0, fixture.nrows, false);
+    fixture.write(dir / "polyco.sf", 0, fixture.nrows, true);
+    const std::vector<fs::path> plain_paths{dir / "plain.sf"};
+    const std::vector<fs::path> poly_paths{dir / "polyco.sf"};
+    pf::SearchStream s_plain(plain_paths, pf::DecodeOptions{.scloffs = true});
+    pf::SearchStream s_poly(poly_paths, pf::DecodeOptions{.scloffs = true});
+    const auto band = fixture_band(fixture, true);
+    const pf::ExtractWindow window{.first = 400, .nsamples = 128, .nbin = 32};
+    CHECK(fold(s_plain, window, band) == fold(s_poly, window, band));
+}

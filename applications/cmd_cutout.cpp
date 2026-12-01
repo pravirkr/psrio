@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace psrio::cli {
@@ -151,26 +152,57 @@ void run_cutout(const CutoutOptions& opts, const Context& ctx) {
     const auto per_bin  = (wanted + opts.nbin - 1U) / opts.nbin;
     const auto nsamples = per_bin * opts.nbin;
 
+    const auto need = psrfits::required_input_samples(nsamples, band);
+    if (stream.nsamples() < need) {
+        throw ValidationError(fmt::format(
+            "psrio: the data are {:.6f} s ({} samples) long, but the window "
+            "and dispersion sweep need {:.6f} s ({} samples)",
+            static_cast<double>(stream.nsamples()) / rate, stream.nsamples(),
+            static_cast<double>(need) / rate, need));
+    }
+    const auto max_first = stream.nsamples() - need;
+
     psrfits::ExtractWindow window{};
     if (opts.toa.has_value()) {
-        const auto toa  = psrfits::parse_mjd(*opts.toa);
-        const auto freq = toa_frequency(opts.toa_freq, band);
-        window = psrfits::centred_window(stream_start, toa, freq, nsamples,
-                                         opts.nbin, band);
+        const auto toa   = psrfits::parse_mjd(*opts.toa);
+        const auto freq  = toa_frequency(opts.toa_freq, band);
+        const auto range = psrfits::usable_toa_range(
+            stream_start, freq, nsamples, band, stream.nsamples());
+        try {
+            window = psrfits::centred_window(stream_start, toa, freq, nsamples,
+                                             opts.nbin, band);
+        } catch (const ValidationError&) {
+            throw ValidationError(fmt::format(
+                "psrio: --toa {} (at --toa-freq {}) starts the window before "
+                "the data; usable --toa range is {} .. {}",
+                *opts.toa, opts.toa_freq, psrfits::format_mjd(range->earliest),
+                psrfits::format_mjd(range->latest)));
+        }
+        if (window.first > max_first) {
+            throw ValidationError(fmt::format(
+                "psrio: --toa {} (at --toa-freq {}) extends past the end of "
+                "the data; usable --toa range is {} .. {}",
+                *opts.toa, opts.toa_freq, psrfits::format_mjd(range->earliest),
+                psrfits::format_mjd(range->latest)));
+        }
     } else {
         // -S is the band-centre arrival time of the window start. With -K,
         // output sample o holds that time for input o + span + zero.
-        const auto at_centre = std::llround(*opts.start_seconds * rate);
-        const auto first =
-            at_centre -
-            (opts.dedisperse ? band.span_centre + band.zero_delay : 0);
-        if (*opts.start_seconds < 0.0 || first < 0) {
+        const auto centre_shift =
+            opts.dedisperse ? band.span_centre + band.zero_delay : 0;
+        const auto at_centre  = std::llround(*opts.start_seconds * rate);
+        const auto first      = at_centre - centre_shift;
+        const double earliest = static_cast<double>(centre_shift) / rate;
+        const double latest =
+            static_cast<double>(static_cast<std::int64_t>(max_first) +
+                                centre_shift) /
+            rate;
+        if (*opts.start_seconds < 0.0 || first < 0 ||
+            std::cmp_greater(first, max_first)) {
             throw ValidationError(fmt::format(
-                "psrio: -S {} s starts the window before the data (the "
-                "earliest with -K is {:.6f} s)",
-                *opts.start_seconds,
-                static_cast<double>(band.span_centre + band.zero_delay) /
-                    rate));
+                "psrio: -S {:.6f} s puts the window outside the data; usable "
+                "-S range is {:.6f} .. {:.6f} s",
+                *opts.start_seconds, earliest, latest));
         }
         window = psrfits::ExtractWindow{
             .first    = static_cast<std::uint64_t>(first),
@@ -194,7 +226,16 @@ void run_cutout(const CutoutOptions& opts, const Context& ctx) {
 
     const auto npol  = stream.input_npol();
     const auto nchan = stream.nchans();
-    std::vector<float> amps(static_cast<std::size_t>(npol * nchan * opts.nbin));
+    const auto nprof = psrfits::detail::checked_mul(npol, nchan, "archive");
+    const auto nvals =
+        psrfits::detail::checked_mul(nprof, opts.nbin, "archive");
+    if (nvals > (std::numeric_limits<std::size_t>::max() / sizeof(float))) {
+        throw ValidationError(fmt::format(
+            "psrio: archive buffer ({} pol x {} chan x {} bin) exceeds "
+            "addressable memory",
+            npol, nchan, opts.nbin));
+    }
+    std::vector<float> amps(static_cast<std::size_t>(nvals));
     psrfits::fold_window(stream, window, band, amps);
 
     psrfits::FoldArchiveSpec spec;

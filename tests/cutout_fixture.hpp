@@ -60,7 +60,10 @@ struct BurstFixture {
 
     /// Write rows [row0, row0 + count) as one file, with STT and NSUBOFFS
     /// for that position in the observation.
-    void write(const std::filesystem::path& path, int row0, int count) const {
+    void write(const std::filesystem::path& path,
+               int row0,
+               int count,
+               bool with_polyco = false) const {
         FitsFileBytes file;
         file.begin_hdu();
         file.key("SIMPLE", "T");
@@ -86,6 +89,26 @@ struct BurstFixture {
         file.key("STT_OFFS",
                  fmt::format("{:.17g}", 0.5 + (row0 * kNsblk * kTbin)));
         file.end_header();
+
+        if (with_polyco) {
+            file.begin_hdu();
+            file.key("XTENSION", "'BINTABLE'");
+            file.key("BITPIX", "8");
+            file.key("NAXIS", "2");
+            file.key("NAXIS1", "8");
+            file.key("NAXIS2", "1");
+            file.key("PCOUNT", "0");
+            file.key("GCOUNT", "1");
+            file.key("TFIELDS", "1");
+            file.key("EXTNAME", "'POLYCO'");
+            file.key("TTYPE1", "'REF_FREQ'");
+            file.key("TFORM1", "'1D'");
+            file.end_header();
+            std::vector<std::byte> poly_row;
+            append_be(poly_row, kObsFreq);
+            file.raw(poly_row);
+            file.pad_data();
+        }
 
         const auto per_row = kNchan * kNpol * kNsblk;
         const auto row_bytes =

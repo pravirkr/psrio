@@ -893,6 +893,30 @@ TEST_CASE("psrio cutout writes one burst-centred archive", "[cli][cutout]") {
         {"cutout", input.string(), "-D", "50", "-K", "-b", "16", "-S", "0.1"});
     CHECK(no_length.code != 0);
     CHECK(no_length.err.find("-T") != std::string::npos);
+
+    // Out-of-range --toa and -S report usable bounds.
+    const auto early_toa = psrio_run(
+        {"cutout", input.string(), "-D", "50", "-K", "-b", "16", "-T", "0.128",
+         "--toa", "59630.041666666666667", "--toa-freq", "centre"});
+    CHECK(early_toa.code != 0);
+    CHECK(early_toa.err.find("usable --toa range") != std::string::npos);
+
+    const auto late_toa = psrio_run(
+        {"cutout", input.string(), "-D", "50", "-K", "-b", "16", "-T", "0.128",
+         "--toa", "59630.041700000000000", "--toa-freq", "centre"});
+    CHECK(late_toa.code != 0);
+    CHECK(late_toa.err.find("usable --toa range") != std::string::npos);
+
+    const auto late_start =
+        psrio_run({"cutout", input.string(), "-D", "50", "-K", "-b", "16", "-T",
+                   "0.128", "-S", "5.0"});
+    CHECK(late_start.code != 0);
+    CHECK(late_start.err.find("usable -S range") != std::string::npos);
+
+    const auto too_long = psrio_run({"cutout", input.string(), "-D", "50", "-K",
+                                     "-b", "16", "-T", "10.0", "-S", "0.2"});
+    CHECK(too_long.code != 0);
+    CHECK(too_long.err.find("dispersion sweep") != std::string::npos);
 }
 
 TEST_CASE("psrio digifil supports globs, file lists, verbose progress, and "

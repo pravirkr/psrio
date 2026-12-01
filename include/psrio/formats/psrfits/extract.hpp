@@ -158,12 +158,55 @@ struct InputSpan {
     std::uint64_t last{0};
 };
 
+/// Usable --toa range [earliest, latest] for a window inside a stream.
+struct ToaRange {
+    ::psrio::detail::Mjd earliest;
+    ::psrio::detail::Mjd latest;
+};
+
 [[nodiscard]] inline InputSpan input_span(const ExtractWindow& window,
                                           const DspsrBand& band) {
     return InputSpan{
         .first = window.first + static_cast<std::uint64_t>(band.min_applied()),
         .last  = window.first + window.nsamples +
                  static_cast<std::uint64_t>(band.max_applied()),
+    };
+}
+
+/// Minimum input samples needed to hold a window of @p nsamples with @p band.
+[[nodiscard]] inline std::uint64_t
+required_input_samples(std::uint64_t nsamples, const DspsrBand& band) {
+    return nsamples + static_cast<std::uint64_t>(band.max_applied());
+}
+
+/// Earliest and latest --toa (at @p toa_freq MHz) whose centred window of
+/// @p nsamples samples fits inside @p stream_samples. Returns std::nullopt
+/// if the stream is too short to hold the window and its dispersion sweep.
+[[nodiscard]] inline std::optional<ToaRange>
+usable_toa_range(const ::psrio::detail::Mjd& stream_start,
+                 double toa_freq,
+                 std::uint64_t nsamples,
+                 const DspsrBand& band,
+                 std::uint64_t stream_samples) {
+    const auto need = required_input_samples(nsamples, band);
+    if (stream_samples < need) {
+        return std::nullopt;
+    }
+    const auto max_first = stream_samples - need;
+    const auto centre_offset =
+        band.dedisperse ? band.span_centre + band.zero_delay : 0;
+    const double shift =
+        dispersion_offset(band.dm, toa_freq, band.centre_frequency);
+    const auto half    = static_cast<std::int64_t>(nsamples / 2U);
+    const auto toa_for = [&](std::uint64_t first) {
+        const auto sample =
+            static_cast<std::int64_t>(first) + half + centre_offset;
+        return (stream_start + (static_cast<double>(sample) / band.rate)) -
+               shift;
+    };
+    return ToaRange{
+        .earliest = toa_for(0U),
+        .latest   = toa_for(max_first),
     };
 }
 
@@ -178,12 +221,22 @@ inline void check_window(const ExtractWindow& window,
             fmt::format("psrio: {} samples do not divide into {} bins",
                         window.nsamples, window.nbin));
     }
+    const auto need = required_input_samples(window.nsamples, band);
+    if (stream_samples < need) {
+        throw ValidationError(fmt::format(
+            "psrio: the data are {:.6f} s ({} samples) long, but the window "
+            "and dispersion sweep need {:.6f} s ({} samples)",
+            static_cast<double>(stream_samples) / band.rate, stream_samples,
+            static_cast<double>(need) / band.rate, need));
+    }
     const auto span = input_span(window, band);
     if (span.last > stream_samples) {
         throw ValidationError(fmt::format(
-            "psrio: the window needs input samples {}..{} but the data end at "
-            "{}",
-            span.first, span.last, stream_samples));
+            "psrio: the window needs input samples {}..{} ({:.6f}..{:.6f} s) "
+            "but the data end at {} ({:.6f} s)",
+            span.first, span.last, static_cast<double>(span.first) / band.rate,
+            static_cast<double>(span.last) / band.rate, stream_samples,
+            static_cast<double>(stream_samples) / band.rate));
     }
 }
 
