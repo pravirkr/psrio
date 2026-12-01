@@ -236,6 +236,20 @@ TEST_CASE("read_products unpacks every product as dspsr", "[cutout][psrfits]") {
     CHECK(one[16] == 50.0F);
     std::vector<float> wrong(5);
     CHECK_THROWS_AS(raw_stream.read_products(1, wrong), psrio::ValidationError);
+
+    // No calibration at all (as psrio cutout without --scloffs): the reader
+    // loads no scale arrays, and the values are still the raw bytes.
+    pf::SearchStream bare_stream(
+        paths, pf::DecodeOptions{.scloffs = false, .weights = false});
+    bare_stream.seek(3);
+    std::vector<float> bare(32);
+    REQUIRE(bare_stream.read_products(1, bare) == 1U);
+    for (int pol = 0; pol < 4; ++pol) {
+        for (int chan = 0; chan < 8; ++chan) {
+            CHECK(bare[static_cast<std::size_t>((pol * 8) + chan)] ==
+                  static_cast<float>(fixture.raw(3, pol, chan)));
+        }
+    }
 }
 
 TEST_CASE("fold_window dedisperses and centres the burst", "[cutout]") {
