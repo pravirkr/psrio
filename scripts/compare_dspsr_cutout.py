@@ -93,7 +93,29 @@ def epoch_seconds(hdr, offs_sub, ref_imjd):
     )
 
 
-def compare(ours_path: Path, ref_path: Path, subint: int, home: Path) -> list[str]:
+def tool_cmd(
+    cmd: list[str],
+    home: Path,
+    singularity: Path | None = None,
+    binds: list[str] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    if singularity is not None:
+        prefix = ["singularity", "exec", "-H", str(home)]
+        for bind in binds or []:
+            prefix.extend(["--bind", bind])
+        prefix.append(str(singularity))
+        return prefix + cmd, dict(os.environ)
+    return cmd, dict(os.environ, HOME=str(home))
+
+
+def compare(
+    ours_path: Path,
+    ref_path: Path,
+    subint: int,
+    home: Path,
+    singularity: Path | None = None,
+    binds: list[str] | None = None,
+) -> list[str]:
     problems: list[str] = []
     ours = fits.open(ours_path, memmap=True)
     ref = fits.open(ref_path, memmap=True)
@@ -168,18 +190,21 @@ def compare(ours_path: Path, ref_path: Path, subint: int, home: Path) -> list[st
     # psrchive reads our archive and gets dspsr's metadata and amplitudes.
     # (The command-line tools are used: the Python bindings abort on some
     # macOS builds while loading ObsDescription.)
-    env = dict(os.environ, HOME=str(home))
     fields = "nbin,nchan,npol,state,dm,dmc,freq,bw,period,name,site,rcvr:name,be:name,length"
-    vo = run(["vap", "-n", "-c", fields, str(ours_path)], env=env, quiet=True).stdout.split()[1:]
-    vr = run(["vap", "-n", "-c", fields, str(ref_path)], env=env, quiet=True).stdout.split()[1:]
+    cmd_vo, env = tool_cmd(["vap", "-n", "-c", fields, str(ours_path)], home, singularity, binds)
+    cmd_vr, _ = tool_cmd(["vap", "-n", "-c", fields, str(ref_path)], home, singularity, binds)
+    vo = run(cmd_vo, env=env, quiet=True).stdout.split()[1:]
+    vr = run(cmd_vr, env=env, quiet=True).stdout.split()[1:]
     for key, a, b in zip(fields.split(","), vo, vr):
         if key == "length":
             continue  # whole-archive length; dspsr's holds every subint
         if a != b:
             problems.append(f"vap {key}: {a} != {b}")
     for chan in (0, so["NCHAN"] // 3, so["NCHAN"] - 1):
-        to = run(["pdv", "-R", "-t", "-i", "0", "-n", str(chan), str(ours_path)], env=env, quiet=True).stdout
-        tr = run(["pdv", "-R", "-t", "-i", str(subint), "-n", str(chan), str(ref_path)], env=env, quiet=True).stdout
+        cmd_to, _ = tool_cmd(["pdv", "-R", "-t", "-i", "0", "-n", str(chan), str(ours_path)], home, singularity, binds)
+        cmd_tr, _ = tool_cmd(["pdv", "-R", "-t", "-i", str(subint), "-n", str(chan), str(ref_path)], home, singularity, binds)
+        to = run(cmd_to, env=env, quiet=True).stdout
+        tr = run(cmd_tr, env=env, quiet=True).stdout
         lo = [line for line in to.splitlines() if line[:1].isdigit()]
         lr = [line.split(None, 1)[1] for line in tr.splitlines() if line[:1].isdigit()]
         lo = [line.split(None, 1)[1] for line in lo]
@@ -193,6 +218,10 @@ def main() -> int:
     parser.add_argument("data", type=Path, nargs="+", help="search-mode PSRFITS file(s)")
     parser.add_argument("--psrio", type=Path, default=Path("build/applications/psrio"))
     parser.add_argument("--dspsr", default="dspsr")
+    parser.add_argument("--singularity", type=Path, default=None,
+                        help="run dspsr/vap/pdv inside this Singularity image")
+    parser.add_argument("--bind", action="append", default=[],
+                        help="Singularity --bind mount spec (repeatable)")
     parser.add_argument("--dm", type=float, default=413.0)
     parser.add_argument("--row", type=int, default=10, help="SUBINT row dspsr starts reading at")
     parser.add_argument("--skip", type=int, default=3,
@@ -204,12 +233,11 @@ def main() -> int:
     parser.add_argument("--keep", action="store_true", help="keep the archives")
     args = parser.parse_args()
 
-    work = args.work or Path(tempfile.mkdtemp(prefix="psrio_cutout_"))
+    work = (args.work or Path(tempfile.mkdtemp(prefix="psrio_cutout_"))).resolve()
     work.mkdir(parents=True, exist_ok=True)
     home = work / "home"
     home.mkdir(exist_ok=True)
     (home / ".psrchive.cfg").touch()
-    env = dict(os.environ, HOME=str(home))
 
     data = [p.resolve() for p in args.data]
     with fits.open(data[0], memmap=True) as hdul:
@@ -267,8 +295,9 @@ def main() -> int:
             cmd.insert(1, "-scloffs")
         if case.dedisperse:
             cmd.insert(1, "-K")
-        run(cmd, env=env, cwd=case_dir)
-        problems = compare(ours, case_dir / "dspsr.ar", sub_index, home)
+        dspsr_cmd, dspsr_env = tool_cmd(cmd, home, args.singularity, args.bind)
+        run(dspsr_cmd, env=dspsr_env, cwd=case_dir)
+        problems = compare(ours, case_dir / "dspsr.ar", sub_index, home, args.singularity, args.bind)
         if problems:
             failures += 1
             print(f"FAIL {name}")
