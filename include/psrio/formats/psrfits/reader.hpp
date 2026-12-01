@@ -214,36 +214,6 @@ struct PolPlan {
     return static_cast<int>(value);
 }
 
-/// Optional numeric card that ignores PSRFITS template unset placeholders
-/// (empty string or "*").
-[[nodiscard]] inline std::optional<double>
-find_optional_number(const Cards& cards, std::string_view key) {
-    const auto text = cards.find(key);
-    if (!text.has_value()) {
-        return std::nullopt;
-    }
-    const auto cleaned = trim(*text);
-    if (cleaned.empty() || cleaned == "*") {
-        return std::nullopt;
-    }
-    return cards.find_number(key);
-}
-
-/// Optional integer card that ignores PSRFITS template unset placeholders
-/// (empty string or "*").
-[[nodiscard]] inline std::optional<std::int64_t>
-find_optional_integer(const Cards& cards, std::string_view key) {
-    const auto text = cards.find(key);
-    if (!text.has_value()) {
-        return std::nullopt;
-    }
-    const auto cleaned = trim(*text);
-    if (cleaned.empty() || cleaned == "*") {
-        return std::nullopt;
-    }
-    return cards.find_integer(key);
-}
-
 } // namespace psrio::formats::psrfits::detail
 
 namespace psrio::formats::psrfits {

@@ -509,3 +509,53 @@ TEST_CASE("write_fold_archive clamps HISTORY NBIN as psrchive does",
     const auto table = pf::detail::parse_search(source, out.string());
     CHECK(table.subint.integer("NBIN") == kBins);
 }
+
+TEST_CASE("write_fold_archive preserves PSRFITS unset '*' numeric placeholders",
+          "[cutout][fits]") {
+    const TempDir dir;
+    pf::FoldArchiveSpec spec;
+    spec.input_primary.add("TELESCOP", "Effelsberg");
+    spec.input_primary.add("BACKEND", "EDD");
+    spec.input_primary.add("ANT_X", "*");
+    spec.input_primary.add("ANT_Y", "*");
+    spec.input_primary.add("ANT_Z", "");
+    spec.input_primary.add("NRCVR", "*");
+    spec.input_primary.add("TCYCLE", "*");
+    spec.input_primary.add("CHAN_DM", "*");
+    spec.input_primary.add("STT_LST", "*");
+    spec.input_subint.add("TBIN", "6.4e-05");
+    spec.input_subint.add("NBITS", "8");
+    spec.input_subint.add("ZERO_OFF", "*");
+    spec.input_subint.add("SIGNINT", "*");
+    spec.input_subint.add("NSBLK", "2048");
+    spec.input_subint.add("NCH_STRT", "*");
+    spec.start            = fixture_start();
+    spec.period           = 0.1;
+    spec.tsubint          = 0.1;
+    spec.nbin             = 8;
+    spec.nchan            = 2;
+    spec.npol             = 1;
+    spec.pol_type         = "INTEN";
+    spec.dm               = 348.8;
+    spec.centre_frequency = 1101.5625;
+    spec.bandwidth        = 750.0;
+    spec.frequencies      = pf::dspsr_channel_frequencies(1101.5625, 750.0, 2);
+    const std::vector<float> amps(16, 1.0F);
+
+    const auto out = dir / "unset.ar";
+    pf::write_fold_archive(out, spec, amps);
+
+    const psrio::detail::ReadFile file(out);
+    const pf::detail::Source source(file);
+    const auto table = pf::detail::parse_search(source, out.string());
+    CHECK(table.primary.value("ANT_X") == "*");
+    CHECK(table.primary.value("ANT_Y") == "*");
+    CHECK(table.primary.value("ANT_Z") == "*");
+    CHECK(table.primary.value("NRCVR") == "*");
+    CHECK(table.primary.value("TCYCLE") == "*");
+    CHECK(table.primary.value("CHAN_DM") == "*");
+    CHECK(table.primary.value("STT_LST") == "*");
+    CHECK(table.subint.value("ZERO_OFF") == "*");
+    CHECK(table.subint.value("SIGNINT") == "*");
+    CHECK(table.subint.value("NCH_STRT") == "*");
+}

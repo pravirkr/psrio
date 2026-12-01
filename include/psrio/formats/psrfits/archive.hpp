@@ -295,12 +295,12 @@ inline constexpr auto kPrimaryKeys = std::to_array<PrimaryKey>({
     case KeyKind::kString:
         return Card::string(key, value.value_or(""), comment);
     case KeyKind::kInteger:
-        if (const auto number = input.find_number(spec.key)) {
+        if (const auto number = find_optional_number(input, spec.key)) {
             return Card::integer(key, std::llround(*number), comment);
         }
         return Card::string(key, "*", comment);
     case KeyKind::kDouble:
-        if (const auto number = input.find_number(spec.key)) {
+        if (const auto number = find_optional_number(input, spec.key)) {
             return Card::real(key, *number, comment);
         }
         return Card::string(key, "*", comment);
@@ -539,7 +539,7 @@ inline void write_fold_archive(const std::filesystem::path& path,
         extra.push_back(Card::integer("NPOL", static_cast<std::int64_t>(npol),
                                       "Polarisation products"));
         const auto copy_real = [&](std::string_view key, std::string comment) {
-            if (const auto value = sub.find_number(key)) {
+            if (const auto value = detail::find_optional_number(sub, key)) {
                 extra.push_back(
                     Card::real(std::string{key}, *value, std::move(comment)));
             } else {
@@ -548,7 +548,7 @@ inline void write_fold_archive(const std::filesystem::path& path,
             }
         };
         const auto copy_int = [&](std::string_view key, std::string comment) {
-            if (const auto value = sub.find_number(key)) {
+            if (const auto value = detail::find_optional_number(sub, key)) {
                 extra.push_back(Card::integer(std::string{key},
                                               std::llround(*value),
                                               std::move(comment)));
