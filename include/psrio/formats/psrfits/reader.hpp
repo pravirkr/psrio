@@ -48,6 +48,7 @@ struct DataLayout {
     int group{1};
     int stride{0};
     bool fast{false};
+    bool little_endian_i16{false};
 };
 
 struct PolPlan {
@@ -105,18 +106,21 @@ struct PolPlan {
             fmt::format("psrio: NCHAN {} is not a whole number of {}-bit bytes",
                         nchan, nbits));
     }
-    if (nbits < 8 && nsblk % samples_per_byte != 0) {
-        throw FormatError(
-            fmt::format("psrio: NSBLK {} is not a whole number of {}-bit bytes",
-                        nsblk, nbits));
+    const int packed_chan    = nbits < 8 ? (nchan * nbits) / 8 : nchan;
+    const bool can_pack_time = nbits < 8 && (nsblk % samples_per_byte == 0);
+    const int default_time   = can_pack_time ? nsblk / samples_per_byte : nsblk;
+    int default_chan         = nchan;
+    if (nbits < 8) {
+        default_chan = can_pack_time ? nchan : packed_chan;
+    } else if (nbits == 16 && data.element_bytes == 1U) {
+        default_chan = nchan * 2;
     }
-    const int time_len = nbits < 8 ? nsblk / samples_per_byte : nsblk;
     std::vector<int> tdim;
     const auto tdim_key = fmt::format("TDIM{}", field);
     if (header.contains(tdim_key)) {
         tdim = parse_tdim(header.value(tdim_key));
     } else {
-        tdim = {nchan, npol, time_len};
+        tdim = {default_chan, npol, default_time};
     }
     if (tdim.size() != 3U) {
         throw FormatError(fmt::format(
@@ -135,14 +139,20 @@ struct PolPlan {
     DataLayout layout;
     layout.shape     = {tdim[2], tdim[1], tdim[0]};
     layout.elem_size = static_cast<int>(data.element_bytes);
-    if ((nbits == 16 && layout.elem_size != 2) ||
-        (nbits != 16 && layout.elem_size != 1)) {
+    if (nbits == 16) {
+        if (layout.elem_size != 2 && layout.elem_size != 1) {
+            throw FormatError(
+                fmt::format("psrio: 16-bit DATA element size is {} byte(s)",
+                            layout.elem_size));
+        }
+        layout.little_endian_i16 = (layout.elem_size == 1);
+    } else if (layout.elem_size != 1) {
         throw FormatError(
             fmt::format("psrio: {}-bit DATA element size is {} byte(s)", nbits,
                         layout.elem_size));
     }
-    const std::array<int, 3> wanted{time_len, npol, nchan};
-    constexpr auto kPerms = std::to_array<std::array<int, 3>>({
+
+    constexpr auto kPerms  = std::to_array<std::array<int, 3>>({
         std::array<int, 3>{0, 1, 2},
         std::array<int, 3>{0, 2, 1},
         std::array<int, 3>{1, 0, 2},
@@ -150,32 +160,74 @@ struct PolPlan {
         std::array<int, 3>{2, 0, 1},
         std::array<int, 3>{2, 1, 0},
     });
-    int chosen            = -1;
-    if (layout.shape == wanted) {
-        chosen = 0;
-    } else {
+    const auto match_shape = [&](int want_time, int want_chan) -> int {
+        const std::array<int, 3> wanted{want_time, npol, want_chan};
+        if (layout.shape == wanted) {
+            return 0;
+        }
+        int found = -1;
         for (std::size_t index = 0; index < kPerms.size(); ++index) {
             const auto& perm = kPerms[index];
-            if (layout.shape[static_cast<std::size_t>(perm[0])] == time_len &&
+            if (layout.shape[static_cast<std::size_t>(perm[0])] == want_time &&
                 layout.shape[static_cast<std::size_t>(perm[1])] == npol &&
-                layout.shape[static_cast<std::size_t>(perm[2])] == nchan) {
-                if (chosen >= 0) {
+                layout.shape[static_cast<std::size_t>(perm[2])] == want_chan) {
+                if (found >= 0) {
                     throw FormatError(fmt::format(
                         "psrio: DATA shape ({}, {}, {}) is ambiguous for "
                         "time {}, pol {}, chan {}",
                         layout.shape[0], layout.shape[1], layout.shape[2],
-                        time_len, npol, nchan));
+                        want_time, npol, want_chan));
                 }
-                chosen = static_cast<int>(index);
+                found = static_cast<int>(index);
             }
         }
+        return found;
+    };
+
+    int time_len  = nsblk;
+    int want_chan = layout.little_endian_i16 ? (nchan * 2) : nchan;
+    int chosen    = -1;
+    if (nbits < 8) {
+        // Sub-byte PSRFITS uses either (NCHAN, NPOL, NSBLK/spb) or
+        // (NCHAN*NBITS/8, NPOL, NSBLK). Check exact canonical axis order for
+        // both conventions before trying permutations.
+        if (can_pack_time &&
+            layout.shape ==
+                std::array<int, 3>{nsblk / samples_per_byte, npol, nchan}) {
+            time_len  = nsblk / samples_per_byte;
+            want_chan = nchan;
+            chosen    = 0;
+        } else if (layout.shape ==
+                   std::array<int, 3>{nsblk, npol, packed_chan}) {
+            time_len  = nsblk;
+            want_chan = packed_chan;
+            chosen    = 0;
+        } else {
+            if (can_pack_time) {
+                time_len  = nsblk / samples_per_byte;
+                want_chan = nchan;
+                chosen    = match_shape(time_len, want_chan);
+            }
+            if (chosen < 0) {
+                time_len  = nsblk;
+                want_chan = packed_chan;
+                chosen    = match_shape(time_len, want_chan);
+            }
+            if (chosen < 0 && !can_pack_time) {
+                throw FormatError(fmt::format(
+                    "psrio: NSBLK {} is not a whole number of {}-bit bytes",
+                    nsblk, nbits));
+            }
+        }
+    } else {
+        chosen = match_shape(time_len, want_chan);
     }
     if (chosen < 0) {
         throw FormatError(fmt::format(
             "psrio: DATA shape ({}, {}, {}) does not match time {}, pol {}, "
             "chan {}",
             layout.shape[0], layout.shape[1], layout.shape[2], time_len, npol,
-            nchan));
+            want_chan));
     }
     const auto& perm = kPerms[static_cast<std::size_t>(chosen)];
     layout.time_axis = perm[0];
@@ -183,7 +235,8 @@ struct PolPlan {
     layout.chan_axis = perm[2];
     const int chan_len =
         layout.shape[static_cast<std::size_t>(layout.chan_axis)];
-    layout.stride = nbits < 8 ? (nchan * nbits) / 8 : nchan * layout.elem_size;
+    layout.stride =
+        nbits < 8 ? packed_chan : (nchan * 2 / (nbits == 16 ? 1 : 2));
     const int byte_len = chan_len * layout.elem_size;
     if (layout.stride <= 0 || byte_len % layout.stride != 0) {
         throw FormatError(
@@ -200,7 +253,7 @@ struct PolPlan {
     layout.fast = nbits >= 8 && layout.group == 1 && layout.time_axis == 0 &&
                   layout.pol_axis == 1 && layout.chan_axis == 2 &&
                   layout.shape[0] == time_len && layout.shape[1] == npol &&
-                  layout.shape[2] == nchan;
+                  layout.shape[2] == want_chan;
     return layout;
 }
 
@@ -420,15 +473,18 @@ public:
      * @brief Read every stored polarisation product, unpacked as dspsr does.
      *
      * Fills @p dest with `count * NPOL * NCHAN` floats ordered
-     * `[time][pol][chan]`. Each 8-bit value is
-     * `fma(float(raw) - ZERO_OFF, DAT_SCL, DAT_OFFS)` with
-     * DecodeOptions::scloffs, or `float(raw)` without. As in dspsr's
-     * FITSUnpacker, bytes are unsigned whatever SIGNINT says, and DAT_WTS and
-     * DecodeOptions::product are ignored. Only 8-bit DATA is supported.
+     * `[time][pol][chan]`. Supports 1-, 2-, 4-, 8-, and 16-bit DATA:
+     * - 1-, 4-, 8-bit: unsigned values (`SIGNINT` ignored), MSB-first for
+     *   sub-byte packing; `fma(float(raw) - ZERO_OFF, DAT_SCL, DAT_OFFS)` with
+     *   DecodeOptions::scloffs, or `float(raw)` without.
+     * - 2-bit: MSB-first fixed dspsr levels `{-2, -0.5, +0.5, +2}` (`ZERO_OFF`
+     *   ignored); `fma(level, DAT_SCL, DAT_OFFS)` with scloffs.
+     * - 16-bit: signed `int16` (`ZERO_OFF` and `SIGNINT` ignored; big-endian
+     *   for FITS `I` columns, little-endian for raw `B` columns).
+     * DAT_WTS and DecodeOptions::product are ignored.
      *
      * @return Samples read, fewer than @p count at the end of the file.
      * @throws ValidationError if @p dest is the wrong size.
-     * @throws FormatError if NBITS is not 8.
      */
     std::uint64_t read_products(std::uint64_t count, std::span<float> dest);
 
@@ -1174,14 +1230,17 @@ inline void SearchFile::decode_i16(const std::byte* cell,
     const auto* base1 = base0 + (nchan * 2U);
     const bool calibrated = m_options.scloffs || m_options.weights;
     float* out            = dest.data();
+    const auto load_i16   = [&](const std::byte* ptr) {
+        return m_layout.little_endian_i16
+                   ? ::psrio::detail::load_little_endian<std::int16_t>(ptr)
+                   : detail::load_be<std::int16_t>(ptr);
+    };
     if (!calibrated) {
         for (std::size_t chan = 0; chan < nchan; ++chan) {
             // NOLINTNEXTLINE(misc-const-correctness): summed when Sum
-            auto value = static_cast<float>(
-                detail::load_be<std::int16_t>(base0 + (chan * 2U)));
+            auto value = static_cast<float>(load_i16(base0 + (chan * 2U)));
             if constexpr (Sum) {
-                value += static_cast<float>(
-                    detail::load_be<std::int16_t>(base1 + (chan * 2U)));
+                value += static_cast<float>(load_i16(base1 + (chan * 2U)));
             }
             out[chan] = value;
         }
@@ -1193,13 +1252,12 @@ inline void SearchFile::decode_i16(const std::byte* cell,
     const float* off1 = off0 + nchan;
     const float* wts  = m_weights.data();
     for (std::size_t chan = 0; chan < nchan; ++chan) {
-        const auto first = static_cast<float>(
-            detail::load_be<std::int16_t>(base0 + (chan * 2U)));
+        const auto first = static_cast<float>(load_i16(base0 + (chan * 2U)));
         // NOLINTNEXTLINE(misc-const-correctness): summed when Sum
         float value = (first * scl0[chan]) + off0[chan];
         if constexpr (Sum) {
-            const auto second = static_cast<float>(
-                detail::load_be<std::int16_t>(base1 + (chan * 2U)));
+            const auto second =
+                static_cast<float>(load_i16(base1 + (chan * 2U)));
             value += (second * scl1[chan]) + off1[chan];
         }
         out[chan] = value * wts[chan];
@@ -1542,16 +1600,105 @@ inline void SearchFile::decode_products(const std::byte* cell,
                                         std::uint64_t isamp,
                                         std::uint64_t count,
                                         std::span<float> dest) const {
-    const auto nchan  = static_cast<std::size_t>(m_nchan);
-    const auto npol   = static_cast<std::size_t>(m_npol);
-    const auto values = nchan * npol;
-    // Without --scloffs there is no calibration (load_calibration() leaves the
-    // scale arrays empty): scale 1, offset 0 and ZERO_OFF 0 make the value
-    // the raw byte, exactly as fma(raw - 0, 1, 0).
+    const auto nchan      = static_cast<std::size_t>(m_nchan);
+    const auto npol       = static_cast<std::size_t>(m_npol);
+    const auto values     = nchan * npol;
     const bool calibrated = m_options.scloffs;
     const float zero      = m_zero;
     const float* scl      = m_scales.data();
     const float* off      = m_offsets.data();
+
+    if (m_input_nbits < 8) {
+        const auto spb        = static_cast<unsigned>(8 / m_input_nbits);
+        const auto nbits      = static_cast<unsigned>(m_input_nbits);
+        const auto mask       = (1U << nbits) - 1U;
+        const auto stride     = static_cast<std::size_t>(m_layout.stride);
+        const bool time_major = m_layout.time_axis == 0 &&
+                                m_layout.pol_axis == 1 &&
+                                m_layout.chan_axis == 2;
+        for (std::uint64_t index = 0; index < count; ++index) {
+            float* out =
+                dest.data() + (static_cast<std::size_t>(index) * values);
+            const auto sample = isamp + index;
+            for (std::size_t pol = 0; pol < npol; ++pol) {
+                const auto pol_base = pol * nchan;
+                const auto* row_bytes =
+                    time_major
+                        ? cell + (((static_cast<std::size_t>(sample) * npol) +
+                                   pol) *
+                                  stride)
+                        : nullptr;
+                for (std::size_t byte_idx = 0; byte_idx < stride; ++byte_idx) {
+                    const auto byte = static_cast<unsigned>(
+                        time_major
+                            ? static_cast<std::uint8_t>(row_bytes[byte_idx])
+                            : packed_byte(cell, sample, static_cast<int>(pol),
+                                          static_cast<int>(byte_idx)));
+                    const auto chan0 = byte_idx * spb;
+                    for (unsigned field = 0; field < spb; ++field) {
+                        const auto shift = (spb - 1U - field) * nbits;
+                        const auto digit = (byte >> shift) & mask;
+                        const auto at    = pol_base + chan0 + field;
+                        if (m_input_nbits == 2) {
+                            const float level =
+                                detail::kTwoBit[static_cast<std::size_t>(
+                                    digit)];
+                            out[at] = calibrated
+                                          ? std::fma(level, scl[at], off[at])
+                                          : level;
+                        } else {
+                            const auto raw = static_cast<float>(digit);
+                            out[at] = calibrated ? std::fma(raw - zero, scl[at],
+                                                            off[at])
+                                                 : raw;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (m_input_nbits == 16) {
+        const auto load_i16 = [&](const std::byte* ptr) {
+            return static_cast<float>(
+                m_layout.little_endian_i16
+                    ? ::psrio::detail::load_little_endian<std::int16_t>(ptr)
+                    : detail::load_be<std::int16_t>(ptr));
+        };
+        for (std::uint64_t index = 0; index < count; ++index) {
+            float* out =
+                dest.data() + (static_cast<std::size_t>(index) * values);
+            if (m_layout.fast) {
+                const auto* base =
+                    cell +
+                    (static_cast<std::size_t>(isamp + index) * values * 2U);
+                for (std::size_t value = 0; value < values; ++value) {
+                    const float raw = load_i16(base + (value * 2U));
+                    out[value] = calibrated
+                                     ? std::fma(raw, scl[value], off[value])
+                                     : raw;
+                }
+                continue;
+            }
+            for (std::size_t pol = 0; pol < npol; ++pol) {
+                for (std::size_t chan = 0; chan < nchan; ++chan) {
+                    const auto linear =
+                        element_index(isamp + index, static_cast<int>(pol),
+                                      static_cast<int>(chan));
+                    const float raw = load_i16(cell + (linear * 2U));
+                    const auto at   = (pol * nchan) + chan;
+                    out[at] =
+                        calibrated ? std::fma(raw, scl[at], off[at]) : raw;
+                }
+            }
+        }
+        return;
+    }
+
+    // 8-bit: without --scloffs there is no calibration (load_calibration()
+    // leaves the scale arrays empty): scale 1, offset 0 and ZERO_OFF 0 make
+    // the value the raw byte, exactly as fma(raw - 0, 1, 0).
     for (std::uint64_t index = 0; index < count; ++index) {
         float* out = dest.data() + (static_cast<std::size_t>(index) * values);
         if (!calibrated) {
@@ -1598,12 +1745,6 @@ inline void SearchFile::decode_products(const std::byte* cell,
 
 inline std::uint64_t SearchFile::read_products(std::uint64_t count,
                                                std::span<float> dest) {
-    if (m_input_nbits != 8) {
-        throw FormatError(fmt::format(
-            "psrio: reading every polarisation product supports 8-bit DATA "
-            "only, not {}-bit",
-            m_input_nbits));
-    }
     const auto per_sample = product_values();
     if (count > 0U &&
         per_sample > (std::numeric_limits<std::uint64_t>::max() / count)) {

@@ -370,9 +370,9 @@ Useful CLI CMake options:
 | `stats`, `bandpass` | `spp_stats`, `spp_bandpass` |
 | `clean rfi/zap-channels/zap-times/zerodm` | `spp_clean` |
 | `dedisperse` (`--device cpu\|cuda[:N]`, needs dmt) | `spp_dedisperse` |
-| `cutout` (`--toa`/`-S`, `-T`, `-b`, `-D`, `-K`, `--scloffs`) | dspsr `-s -c T -T T -b -D [-K] -scloffs` (one burst-centred PSRCHIVE archive) |
+| `cutout` (`--toa`/`-S`, `-T`, `-b`, `-D`, `-K`, `--scloffs`, `--cont`, `--max-memory`) | dspsr `-s -c T -T T -b -D [-K] -scloffs` (one burst-centred PSRCHIVE archive) |
 
-`cutout` writes one fold-mode PSRFITS archive (one sub-integration, period = window length) from search-mode PSRFITS, with the burst in the middle bin, so PSRCHIVE tools and calibration apply as to a dspsr single-pulse archive. Data and metadata follow dspsr's rules (8-bit unpacking with `fmaf`, delays with `DM/2.41e-4` referenced to `OBSFREQ`, weights 1, psrchive's int16 quantiser, dspsr's `OFFS_SUB`), and `scripts/compare_dspsr_cutout.py` checks a window on dspsr's sub-integration grid against dspsr byte for byte. `--toa MJD --toa-freq top|centre|bottom|inf|<MHz>` centres the window; without `-K` the default `-T` is twice the in-band sweep plus 10%.
+`cutout` writes one fold-mode PSRFITS archive (one sub-integration, period = window length) from 1, 2, 4, 8, or 16-bit search-mode PSRFITS, with the burst in the middle bin, so PSRCHIVE tools and calibration apply as to a dspsr single-pulse archive. Data and metadata follow dspsr's rules (unpacking with `fmaf`, delays with `DM/2.41e-4` referenced to `OBSFREQ`, weights 1, psrchive's int16 quantiser, dspsr's `OFFS_SUB`; `--scloffs` is always honoured when requested), and `scripts/compare_dspsr_cutout.py` checks a window on dspsr's sub-integration grid against dspsr byte for byte (including via `--singularity`). `--toa MJD --toa-freq top|centre|bottom|inf|<MHz>` centres the window; without `-K` the default `-T` is twice the in-band sweep plus 10%. Use `--cont` to open multi-file spans lazily in the given order and `--max-memory` (default `8G`, `0` for unlimited) to bound the fold accumulator size.
 
 ```bash
 psrio cutout uwl_*.sf -D 413 -K -b 1024 -T 0.5 --scloffs --toa 59630.4037 -O burst.ar

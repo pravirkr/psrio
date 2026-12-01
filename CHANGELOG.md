@@ -4,10 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-- **CLI**: `psrio cutout` cuts a burst out of search-mode PSRFITS into one fold-mode PSRCHIVE archive, replacing `dspsr -s -c T -T T -b -D [-K] -scloffs`. On a Parkes UWL file a window on dspsr's sub-integration grid matches dspsr byte for byte (DATA, DAT_SCL, DAT_OFFS, DAT_WTS, DAT_FREQ, TSUBINT, OFFS_SUB, PERIOD, header values), with and without `-K`.
+- **CLI**: `psrio cutout` cuts a burst out of 1, 2, 4, 8, or 16-bit search-mode PSRFITS into one fold-mode PSRCHIVE archive, replacing `dspsr -s -c T -T T -b -D [-K] -scloffs`. Supports `--cont` (lazy multi-file streaming), `--drop-cache`, and `--max-memory` (default `8G`), preserves unset `'*'` numeric FITS placeholders, and reports usable TOA/start bounds on coverage errors. Verified byte-identical in stored science data and headers to `dspsr` on Parkes UWL (8-bit, 4-pol), Parkes CryoPAF (2-bit, 1-pol), Effelsberg EDD (8-bit, 4-pol), and 1/2/4/16-bit fixtures, with and without `-K`.
 - **Library**:
-  - `SearchFile`/`SearchStream::read_products()` unpack every stored product as dspsr's FITSUnpacker (`fma`, unsigned bytes, no weights); 8-bit only. `table()` and `path()` expose the parsed headers.
-  - `psrfits/fits_writer.hpp` (FITS cards, binary tables, `FitsWriter`), `psrfits/archive.hpp` (`quantise_profile`, `write_fold_archive`), `psrfits/extract.hpp` (dspsr delays, windows, `fold_window`), and `detail/mjd.hpp` (exact day/second/fraction time stamps for `STT_*` and `OFFS_SUB`).
+  - `SearchFile`/`SearchStream::read_products()` unpacks every stored product across 1, 2, 4, 8, and 16-bit search-mode PSRFITS (both sub-byte `TDIM` conventions and both big-endian `'I'` and little-endian `'B'` 16-bit `DATA`) as `dspsr`'s `FITSUnpacker` (`fma`, unsigned 1/4/8-bit, fixed 2-bit levels, signed 16-bit, no weights). `table()` and `path()` expose the parsed headers.
+  - `SearchFile` and `SearchStream` start background read-ahead at the seeked sample and reset on large forward jumps instead of draining from byte zero.
+  - `psrfits/fits_writer.hpp` (FITS cards, binary tables, `FitsWriter`), `psrfits/archive.hpp` (`quantise_profile`, `write_fold_archive`), `psrfits/extract.hpp` (dspsr delays, windows, usable TOA bounds, `fold_window` including lazy `--cont` streams), and `detail/mjd.hpp` (exact day/second/fraction time stamps for `STT_*` and `OFFS_SUB`).
 
 ## [0.6.0] - 2026-11-16
 

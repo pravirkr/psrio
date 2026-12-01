@@ -2,8 +2,10 @@
 
 #include <CLI/CLI.hpp>
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <ctime>
 #include <filesystem>
@@ -42,7 +44,75 @@ struct CutoutOptions {
     std::optional<double> start_seconds;
     std::optional<double> length_seconds;
     double margin{0.1};
+    std::string max_memory{"8G"};
 };
+
+/// Parse a memory limit like "8G", "512M", "4096K", or "0" (unlimited).
+std::uint64_t parse_memory_bytes(std::string_view text) {
+    text = psrfits::detail::trim(text);
+    if (text.empty()) {
+        throw ValidationError("psrio: --max-memory cannot be empty");
+    }
+    double amount        = 0.0;
+    const auto* begin    = text.data();
+    const auto* end      = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, amount);
+    if (ec != std::errc{} || !std::isfinite(amount) || amount < 0.0) {
+        throw ValidationError(fmt::format(
+            "psrio: --max-memory '{}' is not a valid size (e.g. 8G, 512M, 0)",
+            text));
+    }
+    std::string unit;
+    for (const char* cur = ptr; cur < end; ++cur) {
+        const auto ch = static_cast<unsigned char>(*cur);
+        if (std::isspace(ch) == 0) {
+            unit.push_back(static_cast<char>(std::toupper(ch)));
+        }
+    }
+    double scale = 1.0;
+    if (unit.empty() || unit == "B") {
+        scale = 1.0;
+    } else if (unit == "K" || unit == "KB" || unit == "KIB") {
+        scale = 1024.0;
+    } else if (unit == "M" || unit == "MB" || unit == "MIB") {
+        scale = 1024.0 * 1024.0;
+    } else if (unit == "G" || unit == "GB" || unit == "GIB") {
+        scale = 1024.0 * 1024.0 * 1024.0;
+    } else if (unit == "T" || unit == "TB" || unit == "TIB") {
+        scale = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+    } else {
+        throw ValidationError(fmt::format(
+            "psrio: --max-memory '{}' has unknown unit '{}' (use B, K, M, G, "
+            "or T)",
+            text, unit));
+    }
+    if (amount == 0.0) {
+        return 0U;
+    }
+    const double bytes = amount * scale;
+    if (!std::isfinite(bytes) ||
+        bytes >=
+            static_cast<double>(std::numeric_limits<std::uint64_t>::max())) {
+        return std::numeric_limits<std::uint64_t>::max();
+    }
+    return static_cast<std::uint64_t>(std::llround(bytes));
+}
+
+std::string format_bytes(std::uint64_t bytes) {
+    constexpr double kKiB = 1024.0;
+    constexpr double kMiB = 1024.0 * 1024.0;
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+    if (bytes >= static_cast<std::uint64_t>(kGiB)) {
+        return fmt::format("{:.2f} GiB", static_cast<double>(bytes) / kGiB);
+    }
+    if (bytes >= static_cast<std::uint64_t>(kMiB)) {
+        return fmt::format("{:.2f} MiB", static_cast<double>(bytes) / kMiB);
+    }
+    if (bytes >= static_cast<std::uint64_t>(kKiB)) {
+        return fmt::format("{:.2f} KiB", static_cast<double>(bytes) / kKiB);
+    }
+    return fmt::format("{} B", bytes);
+}
 
 /// Frequency named by --toa-freq: top, bottom, centre, inf, or MHz.
 double toa_frequency(std::string_view text, const psrfits::DspsrBand& band) {
@@ -111,27 +181,36 @@ void run_cutout(const CutoutOptions& opts, const Context& ctx) {
                 path.string()));
         }
     }
-    psrfits::SearchStream stream(opts.inputs, psrfits::DecodeOptions{
-                                                  .scloffs = opts.scloffs,
-                                                  .weights = false,
-                                                  .product = -1,
-                                              });
-    const auto& first   = stream.file(0);
-    const auto& primary = first.table().primary;
-    const auto backend  = std::string(first.backend());
+    const auto max_memory_bytes = parse_memory_bytes(opts.max_memory);
+    const bool check_contiguity = !ctx.force_contiguity;
+    const bool lazy = ctx.force_contiguity && opts.inputs.size() > 1U;
+    psrfits::SearchStream stream(opts.inputs,
+                                 psrfits::DecodeOptions{
+                                     .scloffs = opts.scloffs,
+                                     .weights = false,
+                                     .product = -1,
+                                 },
+                                 {}, check_contiguity, lazy);
+    stream.set_drop_cache(ctx.drop_cache);
+    const auto& first = stream.file(0);
+    // Copy header cards before fold_window(): in lazy --cont mode advancing
+    // past file 0 closes and resets stream.file(0).
+    const auto input_primary = first.table().primary;
+    const auto input_subint  = first.table().subint;
+    const auto backend       = std::string(first.backend());
     if (opts.scloffs && (backend == "GUPPI" || backend == "PUPPI" ||
                          backend == "VEGAS" || backend == "COBALT")) {
         ctx.warn("psrio cutout: dspsr ignores -scloffs for {} data; this "
                  "output applies DAT_SCL and DAT_OFFS",
                  backend);
     }
-    const ::psrio::detail::Mjd stream_start(primary.integer("STT_IMJD"),
-                                            primary.integer("STT_SMJD"),
-                                            primary.number("STT_OFFS"));
+    const ::psrio::detail::Mjd stream_start(input_primary.integer("STT_IMJD"),
+                                            input_primary.integer("STT_SMJD"),
+                                            input_primary.number("STT_OFFS"));
     const double rate = 1.0 / stream.tsamp();
     const auto band   = psrfits::make_dspsr_band(
-        primary.number("OBSFREQ"), primary.number("OBSBW"), stream.nchans(),
-        rate, opts.dm, opts.dedisperse);
+        input_primary.number("OBSFREQ"), input_primary.number("OBSBW"),
+        stream.nchans(), rate, opts.dm, opts.dedisperse);
 
     // Window length: whole samples per bin.
     std::uint64_t wanted = 0;
@@ -154,24 +233,41 @@ void run_cutout(const CutoutOptions& opts, const Context& ctx) {
     const auto nsamples = per_bin * opts.nbin;
 
     const auto need = psrfits::required_input_samples(nsamples, band);
-    if (stream.nsamples() < need) {
-        throw ValidationError(fmt::format(
-            "psrio: the data are {:.6f} s ({} samples) long, but the window "
-            "and dispersion sweep need {:.6f} s ({} samples)",
-            static_cast<double>(stream.nsamples()) / rate, stream.nsamples(),
-            static_cast<double>(need) / rate, need));
+    std::optional<std::uint64_t> max_first;
+    if (stream.has_nsamples()) {
+        if (stream.nsamples() < need) {
+            throw ValidationError(fmt::format(
+                "psrio: the data are {:.6f} s ({} samples) long, but the "
+                "window and dispersion sweep need {:.6f} s ({} samples)",
+                static_cast<double>(stream.nsamples()) / rate,
+                stream.nsamples(), static_cast<double>(need) / rate, need));
+        }
+        max_first = stream.nsamples() - need;
     }
-    const auto max_first = stream.nsamples() - need;
 
     psrfits::ExtractWindow window{};
     if (opts.toa.has_value()) {
-        const auto toa   = psrfits::parse_mjd(*opts.toa);
-        const auto freq  = toa_frequency(opts.toa_freq, band);
-        const auto range = psrfits::usable_toa_range(
-            stream_start, freq, nsamples, band, stream.nsamples());
+        const auto toa  = psrfits::parse_mjd(*opts.toa);
+        const auto freq = toa_frequency(opts.toa_freq, band);
+        const auto range =
+            stream.has_nsamples()
+                ? psrfits::usable_toa_range(stream_start, freq, nsamples, band,
+                                            stream.nsamples())
+                : std::nullopt;
+        const auto earliest_toa = [&] {
+            const auto centre_offset =
+                band.dedisperse ? band.span_centre + band.zero_delay : 0;
+            const auto sample =
+                static_cast<std::int64_t>(nsamples / 2U) + centre_offset;
+            const double shift = psrfits::dispersion_offset(
+                band.dm, freq, band.centre_frequency);
+            return (stream_start + (static_cast<double>(sample) / rate)) -
+                   shift;
+        };
         const auto range_suffix = [&]() -> std::string {
             if (!range.has_value()) {
-                return {};
+                return fmt::format("; earliest usable --toa is {}",
+                                   psrfits::format_mjd(earliest_toa()));
             }
             return fmt::format("; usable --toa range is {} .. {}",
                                psrfits::format_mjd(range->earliest),
@@ -186,7 +282,7 @@ void run_cutout(const CutoutOptions& opts, const Context& ctx) {
                 "the data{}",
                 *opts.toa, opts.toa_freq, range_suffix()));
         }
-        if (window.first > max_first) {
+        if (max_first.has_value() && window.first > *max_first) {
             throw ValidationError(fmt::format(
                 "psrio: --toa {} (at --toa-freq {}) extends past the end of "
                 "the data{}",
@@ -200,16 +296,22 @@ void run_cutout(const CutoutOptions& opts, const Context& ctx) {
         const auto at_centre  = std::llround(*opts.start_seconds * rate);
         const auto first      = at_centre - centre_shift;
         const double earliest = static_cast<double>(centre_shift) / rate;
-        const double latest =
-            static_cast<double>(static_cast<std::int64_t>(max_first) +
-                                centre_shift) /
-            rate;
         if (*opts.start_seconds < 0.0 || first < 0 ||
-            std::cmp_greater(first, max_first)) {
+            (max_first.has_value() && std::cmp_greater(first, *max_first))) {
+            if (max_first.has_value()) {
+                const double latest =
+                    static_cast<double>(static_cast<std::int64_t>(*max_first) +
+                                        centre_shift) /
+                    rate;
+                throw ValidationError(fmt::format(
+                    "psrio: -S {:.6f} s puts the window outside the data; "
+                    "usable -S range is {:.6f} .. {:.6f} s",
+                    *opts.start_seconds, earliest, latest));
+            }
             throw ValidationError(fmt::format(
-                "psrio: -S {:.6f} s puts the window outside the data; usable "
-                "-S range is {:.6f} .. {:.6f} s",
-                *opts.start_seconds, earliest, latest));
+                "psrio: -S {:.6f} s starts the window before the data; "
+                "earliest usable -S is {:.6f} s",
+                *opts.start_seconds, earliest));
         }
         window = psrfits::ExtractWindow{
             .first    = static_cast<std::uint64_t>(first),
@@ -217,7 +319,9 @@ void run_cutout(const CutoutOptions& opts, const Context& ctx) {
             .nbin     = opts.nbin,
         };
     }
-    psrfits::check_window(window, band, stream.nsamples());
+    if (stream.has_nsamples()) {
+        psrfits::check_window(window, band, stream.nsamples());
+    }
 
     const auto timing = psrfits::window_timing(
         stream_start, stream.subint_samples(), window, band);
@@ -236,18 +340,27 @@ void run_cutout(const CutoutOptions& opts, const Context& ctx) {
     const auto nprof = psrfits::detail::checked_mul(npol, nchan, "archive");
     const auto nvals =
         psrfits::detail::checked_mul(nprof, opts.nbin, "archive");
+    const auto nbytes =
+        psrfits::detail::checked_mul(nvals, sizeof(float), "archive");
     if (nvals > (std::numeric_limits<std::size_t>::max() / sizeof(float))) {
         throw ValidationError(fmt::format(
             "psrio: archive buffer ({} pol x {} chan x {} bin) exceeds "
             "addressable memory",
             npol, nchan, opts.nbin));
     }
+    if (max_memory_bytes > 0U && nbytes > max_memory_bytes) {
+        throw ValidationError(fmt::format(
+            "psrio: archive buffer ({} pol x {} chan x {} bin = {}) exceeds "
+            "--max-memory ({}); raise --max-memory or reduce -b",
+            npol, nchan, opts.nbin, format_bytes(nbytes),
+            format_bytes(max_memory_bytes)));
+    }
     std::vector<float> amps(static_cast<std::size_t>(nvals));
     psrfits::fold_window(stream, window, band, amps);
 
     psrfits::FoldArchiveSpec spec;
-    spec.input_primary    = primary;
-    spec.input_subint     = first.table().subint;
+    spec.input_primary    = input_primary;
+    spec.input_subint     = input_subint;
     spec.start            = timing.start;
     spec.period           = timing.period;
     spec.tsubint          = timing.tsubint;
@@ -318,6 +431,10 @@ void add_cutout(CLI::App& app, Context& ctx) {
                     "Output archive (default: <first input stem>_<MJD>.<ext>)");
     sub->add_option("-e,--ext", opts->extension,
                     "Extension of the default name")
+        ->capture_default_str();
+    sub->add_option("--max-memory", opts->max_memory,
+                    "Maximum output buffer RAM, e.g. 8G, 512M, or 0 for "
+                    "unlimited")
         ->capture_default_str();
     add_threads_option(*sub);
     sub->callback([opts, &ctx] { run_cutout(*opts, ctx); });

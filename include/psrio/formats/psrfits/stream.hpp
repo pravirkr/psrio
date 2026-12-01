@@ -765,11 +765,12 @@ inline void SearchStream::seek(std::uint64_t sample) {
         if (sample == 0U) {
             m_sample               = 0U;
             m_current_idx          = 0U;
+            m_last_index           = 0U;
             m_bytes_before_current = 0U;
             publish_progress(0U);
             return;
         }
-        while (!m_all_opened && sample > m_nsamples) {
+        while (!m_all_opened && sample >= m_nsamples) {
             const auto next = m_opened_files;
             ensure_lazy_file(next);
             m_files[next].reader.reset();
@@ -779,6 +780,7 @@ inline void SearchStream::seek(std::uint64_t sample) {
         }
         m_sample               = sample;
         m_current_idx          = index_at(sample);
+        m_last_index           = m_current_idx;
         m_bytes_before_current = 0U;
         for (std::size_t i = 0; i < m_current_idx; ++i) {
             m_bytes_before_current += m_files[i].bytes;
@@ -792,23 +794,25 @@ inline void SearchStream::seek(std::uint64_t sample) {
 }
 
 inline std::size_t SearchStream::index_at(std::uint64_t sample) const {
-    if (m_last_index < m_files.size()) {
+    const auto limit = m_lazy ? m_opened_files : m_files.size();
+    if (m_last_index < limit) {
         const auto& cached = m_files[m_last_index];
         if (sample >= cached.first && sample < cached.first + cached.count) {
             return m_last_index;
         }
-        if (m_last_index + 1U < m_files.size()) {
+        if (m_last_index + 1U < limit) {
             const auto& next = m_files[m_last_index + 1U];
             if (sample >= next.first && sample < next.first + next.count) {
                 return m_last_index + 1U;
             }
         }
     }
-    const auto it = std::ranges::upper_bound(
-        m_files, sample, std::less<>{},
+    const auto end = m_files.begin() + static_cast<std::ptrdiff_t>(limit);
+    const auto it  = std::ranges::upper_bound(
+        m_files.begin(), end, sample, std::less<>{},
         [](const File& entry) { return entry.first + entry.count; });
-    if (it == m_files.end()) {
-        return m_files.size() - 1U;
+    if (it == end) {
+        return limit - 1U;
     }
     return static_cast<std::size_t>(it - m_files.begin());
 }

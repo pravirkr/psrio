@@ -917,6 +917,43 @@ TEST_CASE("psrio cutout writes one burst-centred archive", "[cli][cutout]") {
                                      "-b", "16", "-T", "10.0", "-S", "0.2"});
     CHECK(too_long.code != 0);
     CHECK(too_long.err.find("dispersion sweep") != std::string::npos);
+
+    // --max-memory rejects oversized buffers and accepts 0 (unlimited).
+    const auto tiny_mem =
+        psrio_run({"cutout", input.string(), "-D", "50", "-K", "-b", "32", "-T",
+                   "0.128", "--toa", toa, "--toa-freq", "centre",
+                   "--max-memory", "1K", "-O", dir / "tiny.ar"});
+    CHECK(tiny_mem.code != 0);
+    CHECK(tiny_mem.err.find("--max-memory") != std::string::npos);
+
+    const auto bad_mem = psrio_run(
+        {"cutout", input.string(), "-D", "50", "-K", "-b", "32", "-T", "0.128",
+         "--toa", toa, "--toa-freq", "centre", "--max-memory", "abc"});
+    CHECK(bad_mem.code != 0);
+
+    require_ok(
+        psrio_run({"cutout", input.string(), "-D", "50", "-K", "-b", "32", "-T",
+                   "0.128", "--toa", toa, "--toa-freq", "centre",
+                   "--max-memory", "0", "-O", dir / "unlim.ar"}));
+
+    // --cont opens multi-file inputs lazily and skips timestamp contiguity
+    // checks, matching eager cutout on contiguous files.
+    const auto part_a = dir.path() / "part_a.sf";
+    const auto part_b = dir.path() / "part_b.sf";
+    const auto part_c = dir.path() / "part_gap.sf";
+    fixture.write(part_a, 0, 8);
+    fixture.write(part_b, 8, 8);
+    fixture.write(part_c, 12, 4); // timestamp gap after part_a
+    const auto gapped_eager =
+        psrio_run({"cutout", part_a.string(), part_c.string(), "-D", "50", "-K",
+                   "-b", "32", "-T", "0.128", "--toa", toa, "--toa-freq",
+                   "centre", "-O", dir / "gap_fail.ar"});
+    CHECK(gapped_eager.code != 0);
+    require_ok(
+        psrio_run({"--cont", "cutout", part_a.string(), part_b.string(), "-D",
+                   "50", "-K", "-b", "32", "-T", "0.128", "--scloffs", "--toa",
+                   toa, "--toa-freq", "centre", "-O", dir / "cont_ok.ar"}));
+    CHECK(fs::exists(dir / "cont_ok.ar"));
 }
 
 TEST_CASE("psrio digifil supports globs, file lists, verbose progress, and "

@@ -380,7 +380,18 @@ inline void fold_window(SearchStream& stream,
                         const DspsrBand& band,
                         std::span<float> out,
                         std::uint64_t chunk_bytes = std::uint64_t{64} << 20U) {
-    check_window(window, band, stream.nsamples());
+    if (stream.has_nsamples()) {
+        check_window(window, band, stream.nsamples());
+    } else {
+        if (window.nbin == 0U || window.nsamples == 0U) {
+            throw ValidationError("psrio: the window needs samples and bins");
+        }
+        if (window.nsamples % window.nbin != 0U) {
+            throw ValidationError(
+                fmt::format("psrio: {} samples do not divide into {} bins",
+                            window.nsamples, window.nbin));
+        }
+    }
     const auto nchan = static_cast<std::size_t>(stream.nchans());
     const auto npol  = static_cast<std::size_t>(stream.input_npol());
     const auto nbin  = static_cast<std::size_t>(window.nbin);
@@ -406,7 +417,14 @@ inline void fold_window(SearchStream& stream,
         buffer.resize(static_cast<std::size_t>(count) * per_sample);
         const auto got = stream.read_products(count, buffer);
         if (got != count) {
-            throw FormatError("psrio: the data ended inside the window");
+            const auto available = at + got;
+            throw ValidationError(fmt::format(
+                "psrio: the window needs input samples {}..{} ({:.6f}..{:.6f} "
+                "s) but the data end at {} ({:.6f} s)",
+                span.first, span.last,
+                static_cast<double>(span.first) / band.rate,
+                static_cast<double>(span.last) / band.rate, available,
+                static_cast<double>(available) / band.rate));
         }
         const auto base   = static_cast<std::int64_t>(at) -
                             static_cast<std::int64_t>(window.first);

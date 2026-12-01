@@ -603,3 +603,254 @@ TEST_CASE("cutout ignores input POLYCO HDU and matches plain input",
     const pf::ExtractWindow window{.first = 400, .nsamples = 128, .nbin = 32};
     CHECK(fold(s_plain, window, band) == fold(s_poly, window, band));
 }
+
+TEST_CASE("read_products unpacks 1, 2, 4, and 16-bit DATA as dspsr does",
+          "[cutout][psrfits]") {
+    using psrio::test::append_be;
+    using psrio::test::FitsFileBytes;
+
+    const TempDir dir;
+    const auto write_depth = [&](const fs::path& path, int nbits, int npol,
+                                 std::string_view pol_type, double zero_off,
+                                 std::string_view tform_code,
+                                 std::string_view tdim,
+                                 std::span<const std::byte> data_bytes) {
+        constexpr int kNchan = 8;
+        constexpr int kNsblk = 8;
+        FitsFileBytes file;
+        file.begin_hdu();
+        file.key("SIMPLE", "T");
+        file.key("BITPIX", "8");
+        file.key("NAXIS", "0");
+        file.key("EXTEND", "T");
+        file.key("FITSTYPE", "'PSRFITS'");
+        file.key("OBS_MODE", "'SEARCH'");
+        file.key("TELESCOP", "'Parkes'");
+        file.key("SRC_NAME", "'DepthTest'");
+        file.key("OBSFREQ", "1400.0");
+        file.key("OBSBW", "8.0");
+        file.key("OBSNCHAN", "8");
+        file.key("STT_IMJD", "59630");
+        file.key("STT_SMJD", "3600");
+        file.key("STT_OFFS", "0.0");
+        file.end_header();
+
+        const auto nprof = kNchan * npol;
+        const auto row_bytes =
+            static_cast<std::size_t>(16 + (8 * kNchan) + (4 * kNchan) +
+                                     (8 * nprof)) +
+            data_bytes.size();
+        const auto repeat =
+            tform_code == "I" ? data_bytes.size() / 2U : data_bytes.size();
+        file.begin_hdu();
+        file.key("XTENSION", "'BINTABLE'");
+        file.key("BITPIX", "8");
+        file.key("NAXIS", "2");
+        file.key("NAXIS1", std::to_string(row_bytes));
+        file.key("NAXIS2", "1");
+        file.key("PCOUNT", "0");
+        file.key("GCOUNT", "1");
+        file.key("TFIELDS", "7");
+        file.key("EXTNAME", "'SUBINT'");
+        file.key("TTYPE1", "'TSUBINT'");
+        file.key("TFORM1", "'1D'");
+        file.key("TTYPE2", "'OFFS_SUB'");
+        file.key("TFORM2", "'1D'");
+        file.key("TTYPE3", "'DAT_FREQ'");
+        file.key("TFORM3", "'8D'");
+        file.key("TTYPE4", "'DAT_WTS'");
+        file.key("TFORM4", "'8E'");
+        file.key("TTYPE5", "'DAT_OFFS'");
+        file.key("TFORM5", fmt::format("'{}E'", nprof));
+        file.key("TTYPE6", "'DAT_SCL'");
+        file.key("TFORM6", fmt::format("'{}E'", nprof));
+        file.key("TTYPE7", "'DATA'");
+        file.key("TFORM7", fmt::format("'{}{}'", repeat, tform_code));
+        file.key("TDIM7", fmt::format("'{}'", tdim));
+        file.key("NPOL", std::to_string(npol));
+        file.key("NCHAN", "8");
+        file.key("NBITS", std::to_string(nbits));
+        file.key("NSBLK", std::to_string(kNsblk));
+        file.key("TBIN", "0.001");
+        file.key("POL_TYPE", fmt::format("'{}'", pol_type));
+        file.key("ZERO_OFF", fmt::format("{}", zero_off));
+        file.key("SIGNINT", "1");
+        file.end_header();
+
+        std::vector<std::byte> row;
+        append_be(row, 0.008);
+        append_be(row, 0.004);
+        for (int c = 0; c < kNchan; ++c) {
+            append_be(row, 1396.5 + static_cast<double>(c));
+        }
+        for (int c = 0; c < kNchan; ++c) {
+            append_be(row, 1.0F);
+        }
+        for (int p = 0; p < nprof; ++p) {
+            append_be(row, 10.0F);
+        }
+        for (int p = 0; p < nprof; ++p) {
+            append_be(row, 2.0F);
+        }
+        row.insert(row.end(), data_bytes.begin(), data_bytes.end());
+        REQUIRE(row.size() == row_bytes);
+        file.raw(row);
+        file.pad_data();
+        file.write(path);
+    };
+
+    // 1-bit MSB-first: 0xB2 = 10110010.
+    {
+        std::vector<std::byte> raw(8, std::byte{0});
+        raw[0]          = std::byte{0xB2};
+        const auto path = dir / "d1.sf";
+        write_depth(path, 1, 1, "INTEN", 0.5, "B", "(8,1,1)", raw);
+        const std::vector<fs::path> paths{path};
+        pf::SearchStream plain(
+            paths, pf::DecodeOptions{.scloffs = false, .weights = false});
+        pf::SearchStream cal(
+            paths, pf::DecodeOptions{.scloffs = true, .weights = false});
+        std::vector<float> got_p(8);
+        std::vector<float> got_c(8);
+        REQUIRE(plain.read_products(1, got_p) == 1U);
+        REQUIRE(cal.read_products(1, got_c) == 1U);
+        CHECK(got_p == std::vector<float>{1, 0, 1, 1, 0, 0, 1, 0});
+        CHECK(got_c == std::vector<float>{11, 9, 11, 11, 9, 9, 11, 9});
+    }
+
+    // 2-bit NPOL=2 with both (NCHAN,NPOL,NSBLK/4) and (stride,NPOL,NSBLK).
+    for (const auto* tdim : {"(8,2,2)", "(2,2,8)"}) {
+        std::vector<std::byte> raw(32, std::byte{0});
+        // Sample 0 pol 0: 0x1B (0,1,2,3), 0xE4 (3,2,1,0).
+        // Sample 0 pol 1: 0x00 (0,0,0,0), 0xFF (3,3,3,3).
+        raw[0]          = std::byte{0x1B};
+        raw[1]          = std::byte{0xE4};
+        raw[2]          = std::byte{0x00};
+        raw[3]          = std::byte{0xFF};
+        const auto path = dir / (std::string("d2_") + tdim + ".sf");
+        write_depth(path, 2, 2, "AABB", 1.5, "B", tdim, raw);
+        const std::vector<fs::path> paths{path};
+        pf::SearchStream plain(
+            paths, pf::DecodeOptions{.scloffs = false, .weights = false});
+        pf::SearchStream cal(
+            paths, pf::DecodeOptions{.scloffs = true, .weights = false});
+        std::vector<float> got_p(16);
+        std::vector<float> got_c(16);
+        REQUIRE(plain.read_products(1, got_p) == 1U);
+        REQUIRE(cal.read_products(1, got_c) == 1U);
+        CHECK(got_p == std::vector<float>{-2.0F, -0.5F, 0.5F, 2.0F, 2.0F, 0.5F,
+                                          -0.5F, -2.0F, -2.0F, -2.0F, -2.0F,
+                                          -2.0F, 2.0F, 2.0F, 2.0F, 2.0F});
+        CHECK(got_c == std::vector<float>{6.0F, 9.0F, 11.0F, 14.0F, 14.0F,
+                                          11.0F, 9.0F, 6.0F, 6.0F, 6.0F, 6.0F,
+                                          6.0F, 14.0F, 14.0F, 14.0F, 14.0F});
+    }
+
+    // 4-bit MSB-first, unsigned even with SIGNINT=1.
+    {
+        std::vector<std::byte> raw(32, std::byte{0});
+        raw[0]          = std::byte{0x01};
+        raw[1]          = std::byte{0x23};
+        raw[2]          = std::byte{0x89};
+        raw[3]          = std::byte{0xEF};
+        const auto path = dir / "d4.sf";
+        write_depth(path, 4, 1, "INTEN", 7.5, "B", "(4,1,8)", raw);
+        const std::vector<fs::path> paths{path};
+        pf::SearchStream plain(
+            paths, pf::DecodeOptions{.scloffs = false, .weights = false});
+        pf::SearchStream cal(
+            paths, pf::DecodeOptions{.scloffs = true, .weights = false});
+        std::vector<float> got_p(8);
+        std::vector<float> got_c(8);
+        REQUIRE(plain.read_products(1, got_p) == 1U);
+        REQUIRE(cal.read_products(1, got_c) == 1U);
+        CHECK(got_p == std::vector<float>{0, 1, 2, 3, 8, 9, 14, 15});
+        CHECK(got_c == std::vector<float>{-5, -3, -1, 1, 11, 13, 23, 25});
+    }
+
+    // 16-bit: both FITS big-endian 'I' and raw little-endian 'B' (ZERO_OFF
+    // ignored).
+    {
+        const std::array<std::int16_t, 8> vals{0,  1,    100,   1000,
+                                               -1, -100, -1000, 32767};
+        std::vector<std::byte> be_raw;
+        std::vector<std::byte> le_raw(128, std::byte{0});
+        for (int s = 0; s < 8; ++s) {
+            for (int c = 0; c < 8; ++c) {
+                const auto v = s == 0 ? vals[static_cast<std::size_t>(c)]
+                                      : std::int16_t{0};
+                append_be(be_raw, v);
+                if (s == 0) {
+                    const auto u = static_cast<std::uint16_t>(v);
+                    le_raw[static_cast<std::size_t>(c * 2)] =
+                        std::byte{static_cast<unsigned char>(u & 0xFFU)};
+                    le_raw[static_cast<std::size_t>((c * 2) + 1)] = std::byte{
+                        static_cast<unsigned char>((u >> 8U) & 0xFFU)};
+                }
+            }
+        }
+        const auto p_be = dir / "d16_be.sf";
+        const auto p_le = dir / "d16_le.sf";
+        write_depth(p_be, 16, 1, "INTEN", 100.0, "I", "(8,1,8)", be_raw);
+        write_depth(p_le, 16, 1, "INTEN", 100.0, "B", "(16,1,8)", le_raw);
+        for (const auto& path : {p_be, p_le}) {
+            const std::vector<fs::path> paths{path};
+            pf::SearchStream plain(
+                paths, pf::DecodeOptions{.scloffs = false, .weights = false});
+            pf::SearchStream cal(
+                paths, pf::DecodeOptions{.scloffs = true, .weights = false});
+            std::vector<float> got_p(8);
+            std::vector<float> got_c(8);
+            REQUIRE(plain.read_products(1, got_p) == 1U);
+            REQUIRE(cal.read_products(1, got_c) == 1U);
+            CHECK(got_p ==
+                  std::vector<float>{0, 1, 100, 1000, -1, -100, -1000, 32767});
+            CHECK(got_c ==
+                  std::vector<float>{10, 12, 210, 2010, 8, -190, -1990, 65544});
+        }
+    }
+}
+
+TEST_CASE("fold_window works on lazy --cont multi-file streams",
+          "[cutout][stream]") {
+    const TempDir dir;
+    const BurstFixture fixture;
+    fixture.write(dir / "whole.sf", 0, fixture.nrows);
+    fixture.write(dir / "a.sf", 0, 4);
+    fixture.write(dir / "b.sf", 4, 4);
+    fixture.write(dir / "c.sf", 8, 4);
+    fixture.write(dir / "d.sf", 12, 4);
+    const std::vector<fs::path> whole{dir / "whole.sf"};
+    const std::vector<fs::path> split{dir / "a.sf", dir / "b.sf", dir / "c.sf",
+                                      dir / "d.sf"};
+    pf::SearchStream eager(whole, pf::DecodeOptions{.scloffs = true});
+    const auto band = fixture_band(fixture, true);
+
+    // Seek directly into file 2 while file 3 remains unopened.
+    {
+        pf::SearchStream lazy(split, pf::DecodeOptions{.scloffs = true}, {},
+                              false, true);
+        REQUIRE_FALSE(lazy.has_nsamples());
+        const pf::ExtractWindow window{
+            .first = 560, .nsamples = 128, .nbin = 64};
+        CHECK(fold(eager, window, band) == fold(lazy, window, band));
+    }
+
+    // Seek to an exact file boundary (sample 256 = start of b.sf) and cross
+    // into c.sf.
+    {
+        pf::SearchStream lazy(split, pf::DecodeOptions{.scloffs = true}, {},
+                              false, true);
+        const pf::ExtractWindow window{
+            .first = 256, .nsamples = 320, .nbin = 64};
+        CHECK(fold(eager, window, band) == fold(lazy, window, band));
+    }
+
+    // Window extending past the end of a lazy stream reports EOF cleanly.
+    {
+        pf::SearchStream lazy(split, pf::DecodeOptions{.scloffs = true}, {},
+                              false, true);
+        const pf::ExtractWindow oob{.first = 900, .nsamples = 256, .nbin = 64};
+        CHECK_THROWS_AS(fold(lazy, oob, band), psrio::ValidationError);
+    }
+}
