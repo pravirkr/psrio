@@ -182,15 +182,240 @@ void run_cutout(const CutoutOptions& opts, const Context& ctx) {
         }
     }
     const auto max_memory_bytes = parse_memory_bytes(opts.max_memory);
+    const psrfits::DecodeOptions decode_opts{
+        .scloffs = opts.scloffs,
+        .weights = false,
+        .product = -1,
+    };
+
+    // Helper: check output buffer size against addressable memory and
+    // --max-memory.
+    const auto check_buffer_bytes = [&](std::uint64_t npol,
+                                        std::uint64_t nchan) -> std::size_t {
+        const auto nprof = psrfits::detail::checked_mul(npol, nchan, "archive");
+        const auto nvals =
+            psrfits::detail::checked_mul(nprof, opts.nbin, "archive");
+        const auto nbytes =
+            psrfits::detail::checked_mul(nvals, sizeof(float), "archive");
+        if (nvals > (std::numeric_limits<std::size_t>::max() / sizeof(float))) {
+            throw ValidationError(fmt::format(
+                "psrio: archive buffer ({} pol x {} chan x {} bin) exceeds "
+                "addressable memory",
+                npol, nchan, opts.nbin));
+        }
+        if (max_memory_bytes > 0U && nbytes > max_memory_bytes) {
+            throw ValidationError(fmt::format(
+                "psrio: archive buffer ({} pol x {} chan x {} bin = {}) "
+                "exceeds --max-memory ({}); raise --max-memory or reduce -b",
+                npol, nchan, opts.nbin, format_bytes(nbytes),
+                format_bytes(max_memory_bytes)));
+        }
+        return static_cast<std::size_t>(nvals);
+    };
+
+    const auto compute_window_samples =
+        [&](const psrfits::DspsrBand& band,
+            double rate) -> std::pair<std::uint64_t, std::uint64_t> {
+        std::uint64_t wanted = 0;
+        if (opts.length_seconds.has_value()) {
+            if (!(*opts.length_seconds > 0.0)) {
+                throw ValidationError("psrio: -T must be positive");
+            }
+            wanted = static_cast<std::uint64_t>(
+                std::llround(*opts.length_seconds * rate));
+        } else if (opts.dedisperse) {
+            throw ValidationError("psrio: -K needs the window length -T");
+        } else {
+            wanted = static_cast<std::uint64_t>(
+                std::ceil(2.0 * static_cast<double>(band.max_abs_delay) *
+                          (1.0 + opts.margin)));
+        }
+        wanted             = std::max<std::uint64_t>(wanted, opts.nbin);
+        const auto per_bin = (wanted + opts.nbin - 1U) / opts.nbin;
+        return {per_bin, per_bin * opts.nbin};
+    };
+
+    const auto resolve_output_path =
+        [&](const ::psrio::detail::Mjd& start) -> std::filesystem::path {
+        std::filesystem::path output = opts.output;
+        if (output.empty()) {
+            auto mjd = psrfits::format_mjd(start);
+            mjd.resize(mjd.size() - 2U);
+            output =
+                fmt::format("{}_{}.{}", opts.inputs.front().stem().string(),
+                            mjd, opts.extension);
+        }
+        require_distinct(opts.inputs, output);
+        return output;
+    };
+
+    // Group multiple inputs by (OBSFREQ, OBSBW, NCHAN) unless lazy --cont is
+    // requested (so 500+ single-band files never open all headers up front).
+    std::vector<std::vector<std::filesystem::path>> band_groups;
+    if (opts.inputs.size() > 1U && !ctx.force_contiguity) {
+        struct BandKey {
+            double obsfreq{0.0};
+            double obsbw{0.0};
+            std::uint64_t nchan{0};
+        };
+        std::vector<BandKey> keys;
+        for (const auto& path : opts.inputs) {
+            psrfits::SearchFile probe(path, decode_opts);
+            const BandKey key{
+                .obsfreq = probe.center_frequency(),
+                .obsbw   = probe.bandwidth(),
+                .nchan   = probe.nchans(),
+            };
+            probe.close_handle();
+            bool matched = false;
+            for (std::size_t idx = 0; idx < keys.size(); ++idx) {
+                if (keys[idx].nchan == key.nchan &&
+                    std::abs(keys[idx].obsfreq - key.obsfreq) <= 1e-6 &&
+                    std::abs(keys[idx].obsbw - key.obsbw) <= 1e-6) {
+                    band_groups[idx].push_back(path);
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                keys.push_back(key);
+                band_groups.push_back({path});
+            }
+        }
+    }
+
+    if (band_groups.size() > 1U) {
+        std::vector<std::unique_ptr<psrfits::SearchStream>> streams;
+        std::vector<psrfits::SearchStream*> stream_ptrs;
+        streams.reserve(band_groups.size());
+        stream_ptrs.reserve(band_groups.size());
+        for (const auto& group : band_groups) {
+            auto stream =
+                std::make_unique<psrfits::SearchStream>(group, decode_opts);
+            stream->set_drop_cache(ctx.drop_cache);
+            stream_ptrs.push_back(stream.get());
+            streams.push_back(std::move(stream));
+        }
+
+        const auto plan =
+            psrfits::make_multiband_plan(stream_ptrs, opts.dm, opts.dedisperse);
+        const auto& first        = plan.subbands.front().stream->file(0);
+        const auto input_primary = first.table().primary;
+        const auto input_subint  = first.table().subint;
+        const auto backend       = std::string(first.backend());
+        if (opts.scloffs && (backend == "GUPPI" || backend == "PUPPI" ||
+                             backend == "VEGAS" || backend == "COBALT")) {
+            ctx.warn("psrio cutout: dspsr ignores -scloffs for {} data; this "
+                     "output applies DAT_SCL and DAT_OFFS",
+                     backend);
+        }
+
+        const double rate = plan.band.rate;
+        const auto [per_bin, nsamples] =
+            compute_window_samples(plan.band, rate);
+        ctx.info("psrio cutout: stitching {} frequency bands ({:.3f} .. "
+                 "{:.3f} MHz, {} chan)",
+                 plan.subbands.size(), plan.band.frequencies.front(),
+                 plan.band.frequencies.back(), plan.band.frequencies.size());
+        if (plan.gap_channels > 0U) {
+            ctx.warn("psrio cutout: filling {} missing channel(s) across "
+                     "frequency gaps with zero weight",
+                     plan.gap_channels);
+        }
+
+        const auto win_range =
+            psrfits::usable_multiband_window_range(plan, nsamples);
+        if (!win_range.has_value()) {
+            throw ValidationError(
+                "psrio: the combined sub-bands do not overlap long enough to "
+                "hold the requested window and dispersion sweep");
+        }
+
+        ::psrio::detail::Mjd win_start;
+        if (opts.toa.has_value()) {
+            const auto toa  = psrfits::parse_mjd(*opts.toa);
+            const auto freq = toa_frequency(opts.toa_freq, plan.band);
+            const auto toa_range =
+                psrfits::usable_multiband_toa_range(plan, freq, nsamples);
+            win_start = psrfits::multiband_window_start_for_toa(plan, toa, freq,
+                                                                nsamples);
+            if (win_start.seconds_since(win_range->first) < -0.5 / rate ||
+                win_start.seconds_since(win_range->second) > 0.5 / rate) {
+                const auto suffix =
+                    toa_range.has_value()
+                        ? fmt::format("; usable --toa range is {} .. {}",
+                                      psrfits::format_mjd(toa_range->earliest),
+                                      psrfits::format_mjd(toa_range->latest))
+                        : std::string{};
+                throw ValidationError(fmt::format(
+                    "psrio: --toa {} (at --toa-freq {}) puts the multi-band "
+                    "window outside the data{}",
+                    *opts.toa, opts.toa_freq, suffix));
+            }
+        } else {
+            win_start = psrfits::multiband_window_start_for_seconds(
+                plan, *opts.start_seconds);
+            const double earliest_s =
+                win_range->first.seconds_since(plan.common_start);
+            const double latest_s =
+                win_range->second.seconds_since(plan.common_start);
+            if (*opts.start_seconds < 0.0 ||
+                win_start.seconds_since(win_range->first) < -0.5 / rate ||
+                win_start.seconds_since(win_range->second) > 0.5 / rate) {
+                throw ValidationError(fmt::format(
+                    "psrio: -S {:.6f} s puts the multi-band window outside "
+                    "the data; usable -S range is {:.6f} .. {:.6f} s",
+                    *opts.start_seconds, earliest_s, latest_s));
+            }
+        }
+
+        const auto timing =
+            psrfits::window_timing_at(win_start, nsamples, rate);
+        ctx.info("psrio cutout: window starts at MJD {} ({} samples, {} per "
+                 "bin, P = {:.9g} s)",
+                 psrfits::format_mjd(timing.start), nsamples, per_bin,
+                 timing.period);
+
+        const auto npol = plan.subbands.front().stream->input_npol();
+        const auto nchan =
+            static_cast<std::uint64_t>(plan.band.frequencies.size());
+        const auto nvals = check_buffer_bytes(npol, nchan);
+        std::vector<float> amps(nvals);
+        psrfits::fold_multiband_window(plan, win_start, nsamples, opts.nbin,
+                                       amps);
+
+        psrfits::FoldArchiveSpec spec;
+        spec.input_primary = input_primary;
+        spec.input_subint  = input_subint;
+        spec.start         = timing.start;
+        spec.period        = timing.period;
+        spec.tsubint       = timing.tsubint;
+        spec.offs_sub      = timing.offs_sub;
+        spec.nbin          = opts.nbin;
+        spec.nchan         = static_cast<std::uint32_t>(nchan);
+        spec.npol          = static_cast<std::uint32_t>(npol);
+        spec.pol_type      = psrfits::archive_pol_type(
+            plan.subbands.front().stream->pol_type(), npol);
+        spec.dm               = opts.dm;
+        spec.dedispersed      = opts.dedisperse;
+        spec.centre_frequency = plan.band.centre_frequency;
+        spec.bandwidth        = plan.band.bandwidth;
+        spec.frequencies      = plan.band.frequencies;
+        spec.weights          = plan.weights;
+        spec.command          = command_line(opts);
+        spec.created          = std::time(nullptr);
+
+        const auto output = resolve_output_path(timing.start);
+        psrfits::write_fold_archive(output, spec, amps);
+        ctx.info("psrio cutout: wrote {} ({} pol, {} chan, {} bin)",
+                 output.string(), npol, nchan, opts.nbin);
+        return;
+    }
+
     const bool check_contiguity = !ctx.force_contiguity;
     const bool lazy = ctx.force_contiguity && opts.inputs.size() > 1U;
-    psrfits::SearchStream stream(opts.inputs,
-                                 psrfits::DecodeOptions{
-                                     .scloffs = opts.scloffs,
-                                     .weights = false,
-                                     .product = -1,
-                                 },
-                                 {}, check_contiguity, lazy);
+    psrfits::SearchStream stream(opts.inputs, decode_opts, {}, check_contiguity,
+                                 lazy);
     stream.set_drop_cache(ctx.drop_cache);
     const auto& first = stream.file(0);
     // Copy header cards before fold_window(): in lazy --cont mode advancing
@@ -213,24 +438,7 @@ void run_cutout(const CutoutOptions& opts, const Context& ctx) {
         stream.nchans(), rate, opts.dm, opts.dedisperse);
 
     // Window length: whole samples per bin.
-    std::uint64_t wanted = 0;
-    if (opts.length_seconds.has_value()) {
-        if (!(*opts.length_seconds > 0.0)) {
-            throw ValidationError("psrio: -T must be positive");
-        }
-        wanted = static_cast<std::uint64_t>(
-            std::llround(*opts.length_seconds * rate));
-    } else if (opts.dedisperse) {
-        throw ValidationError("psrio: -K needs the window length -T");
-    } else {
-        // The sweep on either side of the band centre, plus a margin.
-        wanted = static_cast<std::uint64_t>(
-            std::ceil(2.0 * static_cast<double>(band.max_abs_delay) *
-                      (1.0 + opts.margin)));
-    }
-    wanted              = std::max<std::uint64_t>(wanted, opts.nbin);
-    const auto per_bin  = (wanted + opts.nbin - 1U) / opts.nbin;
-    const auto nsamples = per_bin * opts.nbin;
+    const auto [per_bin, nsamples] = compute_window_samples(band, rate);
 
     const auto need = psrfits::required_input_samples(nsamples, band);
     std::optional<std::uint64_t> max_first;
@@ -337,25 +545,8 @@ void run_cutout(const CutoutOptions& opts, const Context& ctx) {
 
     const auto npol  = stream.input_npol();
     const auto nchan = stream.nchans();
-    const auto nprof = psrfits::detail::checked_mul(npol, nchan, "archive");
-    const auto nvals =
-        psrfits::detail::checked_mul(nprof, opts.nbin, "archive");
-    const auto nbytes =
-        psrfits::detail::checked_mul(nvals, sizeof(float), "archive");
-    if (nvals > (std::numeric_limits<std::size_t>::max() / sizeof(float))) {
-        throw ValidationError(fmt::format(
-            "psrio: archive buffer ({} pol x {} chan x {} bin) exceeds "
-            "addressable memory",
-            npol, nchan, opts.nbin));
-    }
-    if (max_memory_bytes > 0U && nbytes > max_memory_bytes) {
-        throw ValidationError(fmt::format(
-            "psrio: archive buffer ({} pol x {} chan x {} bin = {}) exceeds "
-            "--max-memory ({}); raise --max-memory or reduce -b",
-            npol, nchan, opts.nbin, format_bytes(nbytes),
-            format_bytes(max_memory_bytes)));
-    }
-    std::vector<float> amps(static_cast<std::size_t>(nvals));
+    const auto nvals = check_buffer_bytes(npol, nchan);
+    std::vector<float> amps(nvals);
     psrfits::fold_window(stream, window, band, amps);
 
     psrfits::FoldArchiveSpec spec;
@@ -377,14 +568,7 @@ void run_cutout(const CutoutOptions& opts, const Context& ctx) {
     spec.command          = command_line(opts);
     spec.created          = std::time(nullptr);
 
-    std::filesystem::path output = opts.output;
-    if (output.empty()) {
-        auto mjd = psrfits::format_mjd(timing.start);
-        mjd.resize(mjd.size() - 2U);
-        output = fmt::format("{}_{}.{}", opts.inputs.front().stem().string(),
-                             mjd, opts.extension);
-    }
-    require_distinct(opts.inputs, output);
+    const auto output = resolve_output_path(timing.start);
     psrfits::write_fold_archive(output, spec, amps);
     ctx.info("psrio cutout: wrote {} ({} pol, {} chan, {} bin)",
              output.string(), npol, nchan, opts.nbin);
@@ -398,7 +582,8 @@ void add_cutout(CLI::App& app, Context& ctx) {
         "cutout", "Cut a burst out of search-mode PSRFITS into a PSRCHIVE "
                   "archive, as dspsr -s would");
     sub->add_option("inputs", opts->inputs,
-                    "Search-mode PSRFITS files (.sf, .fits) in time order")
+                    "Search-mode PSRFITS files (.sf, .fits); supports "
+                    "multiple time chunks and/or frequency sub-bands")
         ->required()
         ->expected(1, -1)
         ->check(CLI::ExistingFile);

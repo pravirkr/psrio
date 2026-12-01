@@ -344,6 +344,16 @@ public:
     }
     [[nodiscard]] bool fswap_enabled() const noexcept { return m_fswap; }
 
+    /// Release staging/read-ahead buffers and close OS descriptors on all
+    /// currently open member files (reopened on demand if read again).
+    void release_buffers() {
+        for (auto& file : m_files) {
+            if (file.reader.has_value()) {
+                file.reader->close_handle();
+            }
+        }
+    }
+
     void seek(std::uint64_t sample);
     void rewind() { seek(0); }
     void skip(std::int64_t delta) {

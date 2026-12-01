@@ -372,10 +372,15 @@ Useful CLI CMake options:
 | `dedisperse` (`--device cpu\|cuda[:N]`, needs dmt) | `spp_dedisperse` |
 | `cutout` (`--toa`/`-S`, `-T`, `-b`, `-D`, `-K`, `--scloffs`, `--cont`, `--max-memory`) | dspsr `-s -c T -T T -b -D [-K] -scloffs` (one burst-centred PSRCHIVE archive) |
 
-`cutout` writes one fold-mode PSRFITS archive (one sub-integration, period = window length) from 1, 2, 4, 8, or 16-bit search-mode PSRFITS, with the burst in the middle bin, so PSRCHIVE tools and calibration apply as to a dspsr single-pulse archive. Data and metadata follow dspsr's rules (unpacking with `fmaf`, delays with `DM/2.41e-4` referenced to `OBSFREQ`, weights 1, psrchive's int16 quantiser, dspsr's `OFFS_SUB`; `--scloffs` is always honoured when requested), and `scripts/compare_dspsr_cutout.py` checks a window on dspsr's sub-integration grid against dspsr byte for byte (including via `--singularity`). `--toa MJD --toa-freq top|centre|bottom|inf|<MHz>` centres the window; without `-K` the default `-T` is twice the in-band sweep plus 10%. Use `--cont` to open multi-file spans lazily in the given order and `--max-memory` (default `8G`, `0` for unlimited) to bound the fold accumulator size.
+`cutout` writes one fold-mode PSRFITS archive (one sub-integration, period = window length) from 1, 2, 4, 8, or 16-bit search-mode PSRFITS, with the burst in the middle bin, so PSRCHIVE tools and calibration apply as to a dspsr single-pulse archive. Data and metadata follow dspsr's rules (unpacking with `fmaf`, delays with `DM/2.41e-4` referenced to `OBSFREQ`, weights 1, psrchive's int16 quantiser, dspsr's `OFFS_SUB`; `--scloffs` is always honoured when requested), and `scripts/compare_dspsr_cutout.py` checks a window on dspsr's sub-integration grid against dspsr byte for byte (including via `--singularity`). `--toa MJD --toa-freq top|centre|bottom|inf|<MHz>` centres the window; without `-K` the default `-T` is twice the in-band sweep plus 10%. When given multiple frequency sub-bands (e.g. Effelsberg UBB's 7 bands, optionally split in time as well), `cutout` automatically groups by frequency, aligns each band's `STT_IMJD/SMJD/OFFS` onto one phase grid, zero-weight-pads any missing sub-band gaps, and writes one combined archive that `psrsplit`, `pam`, `paz`, and `psradd -R` handle directly. Use `--cont` to open single-band multi-file spans lazily in the given order and `--max-memory` (default `8G`, `0` for unlimited) to bound the fold accumulator size.
 
 ```bash
+# Single band (or multiple time-contiguous files)
 psrio cutout uwl_*.sf -D 413 -K -b 1024 -T 0.5 --scloffs --toa 59630.4037 -O burst.ar
+
+# Multi-band (e.g. 7 Effelsberg UBB sub-bands -> one 7168-channel archive)
+psrio cutout search*/obs/*.fits -D 348.8 -K -b 1024 -T 0.5 --scloffs \
+  --toa 61264.955994231320542 --toa-freq top -j 8 -O frb_ubb.ar
 ```
 
 ### HPC / Large-Observation Example

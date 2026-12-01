@@ -145,6 +145,9 @@ struct FoldArchiveSpec {
     double bandwidth{0.0};
     /// Centre frequency of each channel (DAT_FREQ), MHz.
     std::vector<double> frequencies;
+    /// Optional per-channel weights (DAT_WTS); empty writes 1.0 for every
+    /// channel.
+    std::vector<float> weights;
     /// Recorded in the HISTORY table's PROC_CMD (truncated to 256).
     std::string command;
     /// Creation time for DATE and DATE_PRO.
@@ -363,6 +366,16 @@ primary_header(const FoldArchiveSpec& spec) {
                 std::string{key.key},
                 value.has_value() ? sexagesimal_3dp(*value, dec) : "",
                 std::string{key.comment}));
+        } else if (key.key == "OBSFREQ") {
+            cards.push_back(Card::real("OBSFREQ", spec.centre_frequency,
+                                       std::string{key.comment}));
+        } else if (key.key == "OBSBW") {
+            cards.push_back(
+                Card::real("OBSBW", spec.bandwidth, std::string{key.comment}));
+        } else if (key.key == "OBSNCHAN") {
+            cards.push_back(Card::integer("OBSNCHAN",
+                                          static_cast<std::int64_t>(spec.nchan),
+                                          std::string{key.comment}));
         } else {
             cards.push_back(primary_card(key, input));
         }
@@ -421,6 +434,9 @@ inline void write_fold_archive(const std::filesystem::path& path,
     }
     if (spec.frequencies.size() != nchan) {
         throw ValidationError("psrio: archive needs one frequency per channel");
+    }
+    if (!spec.weights.empty() && spec.weights.size() != nchan) {
+        throw ValidationError("psrio: archive needs one weight per channel");
     }
 
     FitsWriter out(path);
@@ -635,7 +651,8 @@ inline void write_fold_archive(const std::filesystem::path& path,
             at += 8;
         }
         for (std::size_t chan = 0; chan < nchan; ++chan) {
-            store_be(at, 1.0F);
+            const float w = spec.weights.empty() ? 1.0F : spec.weights[chan];
+            store_be(at, w);
             at += 4;
         }
         for (const float value : offsets) {

@@ -954,6 +954,36 @@ TEST_CASE("psrio cutout writes one burst-centred archive", "[cli][cutout]") {
                    "50", "-K", "-b", "32", "-T", "0.128", "--scloffs", "--toa",
                    toa, "--toa-freq", "centre", "-O", dir / "cont_ok.ar"}));
     CHECK(fs::exists(dir / "cont_ok.ar"));
+
+    // Multi-band cutout stitches frequency sub-bands (even with time-split
+    // sub-bands and per-band STT_OFFS offsets) into one combined archive.
+    const auto mb0_a = dir.path() / "mb0_a.sf";
+    const auto mb0_b = dir.path() / "mb0_b.sf";
+    const auto mb1   = dir.path() / "mb1.sf";
+    const auto mb2   = dir.path() / "mb2.sf";
+    fixture.write_subband(mb0_a, 0, 8, 0, 2, 0.0042);
+    fixture.write_subband(mb0_b, 8, 8, 0, 2, 0.0042);
+    fixture.write_subband(mb1, 0, 16, 2, 2, -0.0027);
+    fixture.write_subband(mb2, 0, 16, 4, 4, 0.0000);
+    const auto mb_out = dir / "multiband.ar";
+    const auto mb_res =
+        psrio_run({"-v",         "cutout",       mb2.string(), mb0_b.string(),
+                   mb1.string(), mb0_a.string(), "-D",         "50",
+                   "-K",         "-b",           "32",         "-T",
+                   "0.128",      "--scloffs",    "--toa",      toa,
+                   "--toa-freq", "centre",       "-O",         mb_out});
+    require_ok(mb_res);
+    CHECK(mb_res.err.find("stitching 3 frequency bands") != std::string::npos);
+    const psrio::detail::ReadFile mb_file(mb_out);
+    const psrio::formats::psrfits::detail::Source mb_source(mb_file);
+    const auto mb_table =
+        psrio::formats::psrfits::detail::parse_search(mb_source, mb_out);
+    CHECK(mb_table.primary.number("OBSFREQ") ==
+          Catch::Approx(psrio::test::BurstFixture::kObsFreq));
+    CHECK(mb_table.primary.number("OBSBW") ==
+          Catch::Approx(psrio::test::BurstFixture::kObsBw));
+    CHECK(mb_table.primary.integer("OBSNCHAN") ==
+          psrio::test::BurstFixture::kNchan);
 }
 
 TEST_CASE("psrio digifil supports globs, file lists, verbose progress, and "

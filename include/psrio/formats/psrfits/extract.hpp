@@ -474,4 +474,466 @@ inline void fold_window(SearchStream& stream,
     return "AABBCRCI";
 }
 
+/// One frequency sub-band participating in a multi-band stitched cutout.
+struct SubBand {
+    SearchStream* stream{nullptr};
+    ::psrio::detail::Mjd start;
+    std::uint64_t channel_offset{0};
+    std::uint64_t nchan{0};
+    double centre_frequency{0.0};
+    double bandwidth{0.0};
+};
+
+/// Combined channel grid and per-band layout across frequency sub-bands.
+struct MultiBandPlan {
+    DspsrBand band;
+    std::vector<SubBand> subbands;
+    /// Per-channel weights (1 for covered channels, 0 for missing-band gaps).
+    std::vector<float> weights;
+    /// Latest sub-band start MJD (first epoch where every sub-band has data).
+    ::psrio::detail::Mjd common_start;
+    /// Number of gap channels filled with zero weight.
+    std::uint64_t gap_channels{0};
+};
+
+/**
+ * @brief Build a unified frequency-stitched band plan from multiple sub-bands.
+ *
+ * Sub-bands are validated for matching TBIN, NPOL, POL_TYPE, channel width
+ * sign and spacing, and sorted in the direction of OBSBW. Integer-channel gaps
+ * between sub-bands (e.g. a missing receiver sub-band) are filled with zero
+ * weight so the output archive retains a uniform PSRCHIVE frequency grid.
+ */
+[[nodiscard]] inline MultiBandPlan make_multiband_plan(
+    std::span<SearchStream* const> streams, double dm, bool dedisperse) {
+    if (streams.empty()) {
+        throw ValidationError("psrio: multi-band cutout needs at least one "
+                              "sub-band");
+    }
+    for (const auto* stream : streams) {
+        if (stream == nullptr) {
+            throw ValidationError("psrio: null sub-band stream");
+        }
+    }
+    const auto* ref     = streams.front();
+    const double tsamp  = ref->tsamp();
+    const double rate   = 1.0 / tsamp;
+    const auto npol     = ref->input_npol();
+    const auto pol_type = std::string(ref->pol_type());
+    const double ref_bw = ref->bandwidth();
+    if (!(tsamp > 0.0) || ref->nchans() == 0U || ref_bw == 0.0) {
+        throw FormatError("psrio: sub-band has invalid timing or frequency "
+                          "metadata");
+    }
+    const double df = ref_bw / static_cast<double>(ref->nchans());
+
+    std::vector<SubBand> subbands;
+    subbands.reserve(streams.size());
+    for (auto* stream : streams) {
+        if (std::abs(stream->tsamp() - tsamp) > (1e-9 * tsamp)) {
+            throw FormatError(fmt::format(
+                "psrio: sub-band TBIN mismatch ({:.12g} s vs {:.12g} s)",
+                stream->tsamp(), tsamp));
+        }
+        if (stream->input_npol() != npol || stream->pol_type() != pol_type) {
+            throw FormatError(fmt::format(
+                "psrio: sub-band polarisation mismatch ({} {} vs {} {})",
+                stream->input_npol(), stream->pol_type(), npol, pol_type));
+        }
+        if (stream->nchans() == 0U || stream->bandwidth() == 0.0) {
+            throw FormatError("psrio: sub-band has empty frequency axis");
+        }
+        const double band_df =
+            stream->bandwidth() / static_cast<double>(stream->nchans());
+        if ((band_df > 0.0) != (df > 0.0)) {
+            throw FormatError("psrio: sub-bands have opposite OBSBW signs");
+        }
+        if (std::abs(band_df - df) > (1e-6 * std::abs(df))) {
+            throw FormatError(fmt::format(
+                "psrio: sub-band channel width mismatch ({:.9g} vs {:.9g} MHz)",
+                band_df, df));
+        }
+        const auto& prim = stream->file(0).table().primary;
+        const ::psrio::detail::Mjd band_start(prim.integer("STT_IMJD"),
+                                              prim.integer("STT_SMJD"),
+                                              prim.number("STT_OFFS"));
+        subbands.push_back(SubBand{
+            .stream           = stream,
+            .start            = band_start,
+            .channel_offset   = 0,
+            .nchan            = stream->nchans(),
+            .centre_frequency = stream->center_frequency(),
+            .bandwidth        = stream->bandwidth(),
+        });
+    }
+
+    std::ranges::sort(subbands, [&](const SubBand& left, const SubBand& right) {
+        return df > 0.0 ? left.centre_frequency < right.centre_frequency
+                        : left.centre_frequency > right.centre_frequency;
+    });
+
+    const auto band_first_freq = [&](const SubBand& sub) {
+        return sub.centre_frequency - (0.5 * sub.bandwidth) + (0.5 * df);
+    };
+    const auto band_last_freq = [&](const SubBand& sub) {
+        return band_first_freq(sub) +
+               (static_cast<double>(sub.nchan - 1U) * df);
+    };
+
+    std::uint64_t total_nchan  = 0;
+    std::uint64_t gap_channels = 0;
+    for (std::size_t idx = 0; idx < subbands.size(); ++idx) {
+        if (idx > 0U) {
+            const double step_chans = (band_first_freq(subbands[idx]) -
+                                       band_last_freq(subbands[idx - 1U])) /
+                                      df;
+            if (step_chans < (1.0 - 1e-3)) {
+                throw FormatError(fmt::format(
+                    "psrio: frequency sub-bands at {:.4f} MHz and {:.4f} MHz "
+                    "overlap",
+                    subbands[idx - 1U].centre_frequency,
+                    subbands[idx].centre_frequency));
+            }
+            const double gap_double = step_chans - 1.0;
+            const auto gap          = std::llround(gap_double);
+            if (gap < 0 ||
+                std::abs(gap_double - static_cast<double>(gap)) > 1e-3) {
+                throw FormatError(fmt::format(
+                    "psrio: frequency sub-bands at {:.4f} MHz and {:.4f} MHz "
+                    "do not lie on a uniform {:.6f} MHz channel grid",
+                    subbands[idx - 1U].centre_frequency,
+                    subbands[idx].centre_frequency, std::abs(df)));
+            }
+            const auto gap_u = static_cast<std::uint64_t>(gap);
+            total_nchan += gap_u;
+            gap_channels += gap_u;
+        }
+        subbands[idx].channel_offset = total_nchan;
+        total_nchan += subbands[idx].nchan;
+    }
+
+    std::vector<float> weights(static_cast<std::size_t>(total_nchan), 0.0F);
+    for (const auto& sub : subbands) {
+        for (std::uint64_t lc = 0; lc < sub.nchan; ++lc) {
+            weights[static_cast<std::size_t>(sub.channel_offset + lc)] = 1.0F;
+        }
+    }
+
+    const double first_freq = band_first_freq(subbands.front());
+    const double total_bw   = static_cast<double>(total_nchan) * df;
+    const double total_centre =
+        first_freq + (0.5 * static_cast<double>(total_nchan - 1U) * df);
+
+    auto common_start = subbands.front().start;
+    for (std::size_t idx = 1; idx < subbands.size(); ++idx) {
+        if (subbands[idx].start.seconds_since(common_start) > 0.0) {
+            common_start = subbands[idx].start;
+        }
+    }
+
+    MultiBandPlan plan;
+    plan.band = make_dspsr_band(total_centre, total_bw, total_nchan, rate, dm,
+                                dedisperse);
+    plan.subbands     = std::move(subbands);
+    plan.weights      = std::move(weights);
+    plan.common_start = common_start;
+    plan.gap_channels = gap_channels;
+    return plan;
+}
+
+/// Window timing metadata for an arbitrary output window start MJD.
+[[nodiscard]] inline WindowTiming
+window_timing_at(const ::psrio::detail::Mjd& win_start,
+                 std::uint64_t nsamples,
+                 double rate) {
+    WindowTiming out;
+    out.start          = win_start;
+    out.period         = static_cast<double>(nsamples) / rate;
+    out.tsubint        = out.period;
+    const auto end     = out.start + out.period;
+    auto mid           = ::psrio::detail::Mjd::midpoint(out.start, end);
+    const double phase = std::fmod(mid.in_seconds(), out.period) / out.period;
+    mid -= phase * out.period;
+    out.offs_sub = mid.seconds_since(out.start);
+    return out;
+}
+
+/// Output window start MJD centred on @p toa (at @p toa_freq MHz) across a
+/// stitched multi-band plan, snapped to the sample grid of `plan.common_start`.
+[[nodiscard]] inline ::psrio::detail::Mjd
+multiband_window_start_for_toa(const MultiBandPlan& plan,
+                               const ::psrio::detail::Mjd& toa,
+                               double toa_freq,
+                               std::uint64_t nsamples) {
+    const double shift =
+        dispersion_offset(plan.band.dm, toa_freq, plan.band.centre_frequency);
+    const auto at_centre    = toa + shift;
+    const auto half_samples = nsamples / 2U;
+    const double half    = static_cast<double>(half_samples) / plan.band.rate;
+    const auto raw_start = at_centre - half;
+    const auto snapped   = static_cast<std::int64_t>(std::llround(
+        raw_start.seconds_since(plan.common_start) * plan.band.rate));
+    return plan.common_start + (static_cast<double>(snapped) / plan.band.rate);
+}
+
+/// Output window start MJD for `-S <start_seconds>` relative to
+/// `plan.common_start` (band-centre arrival time of the window start).
+[[nodiscard]] inline ::psrio::detail::Mjd
+multiband_window_start_for_seconds(const MultiBandPlan& plan,
+                                   double start_seconds) {
+    const auto sample =
+        static_cast<std::int64_t>(std::llround(start_seconds * plan.band.rate));
+    const auto offset =
+        sample - (plan.band.dedisperse ? plan.band.span_centre : 0);
+    return plan.common_start + (static_cast<double>(offset) / plan.band.rate);
+}
+
+/// Earliest and latest valid output window start MJDs whose dispersion-shifted
+/// samples fit inside every sub-band of @p plan.
+[[nodiscard]] inline std::optional<
+    std::pair<::psrio::detail::Mjd, ::psrio::detail::Mjd>>
+usable_multiband_window_range(const MultiBandPlan& plan,
+                              std::uint64_t nsamples) {
+    if (plan.subbands.empty()) {
+        return std::nullopt;
+    }
+    const double rate    = plan.band.rate;
+    const double win_sec = static_cast<double>(nsamples) / rate;
+    ::psrio::detail::Mjd earliest;
+    ::psrio::detail::Mjd latest;
+    bool have = false;
+    for (const auto& sub : plan.subbands) {
+        if (!sub.stream->has_nsamples()) {
+            return std::nullopt;
+        }
+        double min_delay = 0.0;
+        double max_delay = 0.0;
+        if (plan.band.dedisperse) {
+            min_delay = std::numeric_limits<double>::infinity();
+            max_delay = -std::numeric_limits<double>::infinity();
+            for (std::uint64_t lc = 0; lc < sub.nchan; ++lc) {
+                const auto gc =
+                    static_cast<std::size_t>(sub.channel_offset + lc);
+                const double d =
+                    dispersion_offset(plan.band.dm, plan.band.frequencies[gc],
+                                      plan.band.centre_frequency);
+                min_delay = std::min(min_delay, d);
+                max_delay = std::max(max_delay, d);
+            }
+        }
+        const auto sub_earliest = sub.start + max_delay;
+        const auto sub_latest =
+            sub.start + (static_cast<double>(sub.stream->nsamples()) / rate) -
+            win_sec + min_delay;
+        if (!have) {
+            earliest = sub_earliest;
+            latest   = sub_latest;
+            have     = true;
+        } else {
+            if (sub_earliest.seconds_since(earliest) > 0.0) {
+                earliest = sub_earliest;
+            }
+            if (sub_latest.seconds_since(latest) < 0.0) {
+                latest = sub_latest;
+            }
+        }
+    }
+    if (!have || earliest.seconds_since(latest) > 0.0) {
+        return std::nullopt;
+    }
+    return std::pair{earliest, latest};
+}
+
+/// Earliest and latest usable `--toa` (at @p toa_freq MHz) across all
+/// sub-bands of @p plan.
+[[nodiscard]] inline std::optional<ToaRange> usable_multiband_toa_range(
+    const MultiBandPlan& plan, double toa_freq, std::uint64_t nsamples) {
+    const auto win_range = usable_multiband_window_range(plan, nsamples);
+    if (!win_range.has_value()) {
+        return std::nullopt;
+    }
+    const auto half_samples = nsamples / 2U;
+    const double half = static_cast<double>(half_samples) / plan.band.rate;
+    const double shift =
+        dispersion_offset(plan.band.dm, toa_freq, plan.band.centre_frequency);
+    return ToaRange{
+        .earliest = (win_range->first + half) - shift,
+        .latest   = (win_range->second + half) - shift,
+    };
+}
+
+/**
+ * @brief Fold a window across multiple frequency sub-bands into one output
+ * buffer.
+ *
+ * Each sub-band is aligned from its own `STT_IMJD/SMJD/OFFS` to @p win_start
+ * (with per-channel dispersion delays referenced to
+ * `plan.band.centre_frequency` when `plan.band.dedisperse` is true) and
+ * streamed in bounded @p chunk_bytes chunks into its channel slice of @p out.
+ * Any gap channels between sub-bands remain zero.
+ *
+ * @param out `[pol][chan][bin]` amplitudes, NPOL * total_nchan * nbin floats.
+ */
+inline void fold_multiband_window(const MultiBandPlan& plan,
+                                  const ::psrio::detail::Mjd& win_start,
+                                  std::uint64_t nsamples,
+                                  std::uint32_t nbin,
+                                  std::span<float> out,
+                                  std::uint64_t chunk_bytes = std::uint64_t{64}
+                                                              << 20U) {
+    if (plan.subbands.empty()) {
+        throw ValidationError("psrio: multi-band fold needs a sub-band");
+    }
+    if (nbin == 0U || nsamples == 0U) {
+        throw ValidationError("psrio: the window needs samples and bins");
+    }
+    if (nsamples % nbin != 0U) {
+        throw ValidationError(fmt::format(
+            "psrio: {} samples do not divide into {} bins", nsamples, nbin));
+    }
+    const auto total_nchan = plan.band.frequencies.size();
+    const auto npol =
+        static_cast<std::size_t>(plan.subbands.front().stream->input_npol());
+    const auto nbin_sz = static_cast<std::size_t>(nbin);
+    if (out.size() != npol * total_nchan * nbin_sz) {
+        throw ValidationError(
+            fmt::format("psrio: fold output has {} values, needs {}",
+                        out.size(), npol * total_nchan * nbin_sz));
+    }
+
+    const double rate = plan.band.rate;
+    const auto spb    = static_cast<std::int64_t>(nsamples / nbin);
+    const auto ns_i64 = static_cast<std::int64_t>(nsamples);
+
+    struct BandSchedule {
+        std::uint64_t span_first{0};
+        std::uint64_t span_last{0};
+        std::vector<std::int64_t> local_shifts;
+    };
+    std::vector<BandSchedule> schedules;
+    schedules.reserve(plan.subbands.size());
+
+    // Validate every sub-band's input coverage before reading any data.
+    for (const auto& sub : plan.subbands) {
+        const auto sub_nchan = static_cast<std::size_t>(sub.nchan);
+        std::vector<std::int64_t> starts(sub_nchan);
+        const double delta_samples = win_start.seconds_since(sub.start) * rate;
+        const bool on_grid =
+            std::abs(delta_samples - std::round(delta_samples)) < 1e-6;
+        const auto base_sample =
+            static_cast<std::int64_t>(std::llround(delta_samples));
+        std::int64_t min_s = std::numeric_limits<std::int64_t>::max();
+        std::int64_t max_s = std::numeric_limits<std::int64_t>::min();
+        for (std::size_t lc = 0; lc < sub_nchan; ++lc) {
+            const auto gc  = static_cast<std::size_t>(sub.channel_offset) + lc;
+            std::int64_t s = base_sample;
+            if (plan.band.dedisperse) {
+                if (on_grid) {
+                    s = base_sample -
+                        dspsr_sample_delay(plan.band.dm,
+                                           plan.band.centre_frequency,
+                                           plan.band.frequencies[gc], rate);
+                } else {
+                    const double d_sec = dispersion_offset(
+                        plan.band.dm, plan.band.frequencies[gc],
+                        plan.band.centre_frequency);
+                    s = static_cast<std::int64_t>(
+                        std::llround(delta_samples - (d_sec * rate)));
+                }
+            }
+            starts[lc] = s;
+            min_s      = std::min(min_s, s);
+            max_s      = std::max(max_s, s);
+        }
+        if (min_s < 0) {
+            throw ValidationError(fmt::format(
+                "psrio: sub-band {:.4f} MHz window starts {:.6f} s before the "
+                "data",
+                sub.centre_frequency, -static_cast<double>(min_s) / rate));
+        }
+        const auto span_first = static_cast<std::uint64_t>(min_s);
+        const auto span_last  = static_cast<std::uint64_t>(max_s) + nsamples;
+        if (sub.stream->has_nsamples() && span_last > sub.stream->nsamples()) {
+            throw ValidationError(fmt::format(
+                "psrio: sub-band {:.4f} MHz needs input samples {}..{} "
+                "({:.6f}..{:.6f} s) but the data end at {} ({:.6f} s)",
+                sub.centre_frequency, span_first, span_last,
+                static_cast<double>(span_first) / rate,
+                static_cast<double>(span_last) / rate, sub.stream->nsamples(),
+                static_cast<double>(sub.stream->nsamples()) / rate));
+        }
+        std::vector<std::int64_t> local_shifts(sub_nchan);
+        for (std::size_t lc = 0; lc < sub_nchan; ++lc) {
+            local_shifts[lc] = starts[lc] - min_s;
+        }
+        schedules.push_back(BandSchedule{
+            .span_first   = span_first,
+            .span_last    = span_last,
+            .local_shifts = std::move(local_shifts),
+        });
+    }
+
+    std::ranges::fill(out, 0.0F);
+    std::vector<float> buffer;
+    for (std::size_t idx = 0; idx < plan.subbands.size(); ++idx) {
+        const auto& sub       = plan.subbands[idx];
+        const auto& sched     = schedules[idx];
+        const auto sub_nchan  = static_cast<std::size_t>(sub.nchan);
+        const auto chan_off   = static_cast<std::size_t>(sub.channel_offset);
+        const auto per_sample = npol * sub_nchan;
+        const auto chunk      = std::max<std::uint64_t>(
+            1U, chunk_bytes / (per_sample * sizeof(float)));
+        sub.stream->seek(sched.span_first);
+        for (std::uint64_t at = sched.span_first; at < sched.span_last;) {
+            const auto count = std::min(chunk, sched.span_last - at);
+            buffer.resize(static_cast<std::size_t>(count) * per_sample);
+            const auto got = sub.stream->read_products(count, buffer);
+            if (got != count) {
+                const auto available = at + got;
+                throw ValidationError(fmt::format(
+                    "psrio: sub-band {:.4f} MHz needs input samples {}..{} "
+                    "({:.6f}..{:.6f} s) but the data end at {} ({:.6f} s)",
+                    sub.centre_frequency, sched.span_first, sched.span_last,
+                    static_cast<double>(sched.span_first) / rate,
+                    static_cast<double>(sched.span_last) / rate, available,
+                    static_cast<double>(available) / rate));
+            }
+            const auto base = static_cast<std::int64_t>(at - sched.span_first);
+            const float* data = buffer.data();
+            const auto ncount = static_cast<std::int64_t>(count);
+            [[maybe_unused]] const bool wide =
+                ::psrio::detail::parallel_worthwhile(count * per_sample);
+            PSRIO_OMP(omp parallel for default(none) schedule(static) if (wide)
+                          shared(sub_nchan, total_nchan, chan_off, npol,
+                                 nbin_sz, per_sample, sched, spb, ns_i64,
+                                 ncount, base, data, out))
+            for (std::size_t lc = 0; lc < sub_nchan; ++lc) {
+                const auto shift = sched.local_shifts[lc];
+                const auto lo    = std::max<std::int64_t>(0, shift - base);
+                const auto hi =
+                    std::min<std::int64_t>(ncount, ns_i64 + shift - base);
+                const auto gc = chan_off + lc;
+                for (std::size_t pol = 0; pol < npol; ++pol) {
+                    float* prof =
+                        out.data() + (((pol * total_nchan) + gc) * nbin_sz);
+                    const float* input = data + (pol * sub_nchan) + lc;
+                    for (std::int64_t t = lo; t < hi; ++t) {
+                        const auto index = base + t - shift;
+                        prof[static_cast<std::size_t>(index / spb)] +=
+                            input[static_cast<std::size_t>(t) * per_sample];
+                    }
+                }
+            }
+            at += count;
+        }
+        // Release this sub-band's read buffers before moving to the next band.
+        sub.stream->release_buffers();
+    }
+
+    const auto hits = static_cast<double>(spb);
+    for (auto& value : out) {
+        value = static_cast<float>(static_cast<double>(value) / (1.0 * hits));
+    }
+}
+
 } // namespace psrio::formats::psrfits

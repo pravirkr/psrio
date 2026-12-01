@@ -854,3 +854,151 @@ TEST_CASE("fold_window works on lazy --cont multi-file streams",
         CHECK_THROWS_AS(fold(lazy, oob, band), psrio::ValidationError);
     }
 }
+
+TEST_CASE("multi-band cutout stitches frequency sub-bands, STT_OFFS offsets, "
+          "and gaps",
+          "[cutout][multiband]") {
+    const TempDir dir;
+    const BurstFixture fixture;
+    const double rate = 1.0 / BurstFixture::kTbin;
+    const psrio::detail::Mjd base_start(59630, 3600, 0.5);
+    const auto burst_mjd =
+        base_start + (static_cast<double>(fixture.pulse) * BurstFixture::kTbin);
+
+    // 1. Splitting 8 channels into 4 sub-bands (zero STT_OFFS shift, passed in
+    // scrambled frequency order) matches the single 8-channel file bit-for-bit
+    // both with -K and without -K.
+    fixture.write(dir / "whole.sf", 0, fixture.nrows);
+    fixture.write_subband(dir / "b0.sf", 0, fixture.nrows, 0, 2);
+    fixture.write_subband(dir / "b1.sf", 0, fixture.nrows, 2, 2);
+    fixture.write_subband(dir / "b2.sf", 0, fixture.nrows, 4, 2);
+    fixture.write_subband(dir / "b3.sf", 0, fixture.nrows, 6, 2);
+
+    const std::vector<fs::path> whole_paths{dir / "whole.sf"};
+    pf::SearchStream whole(whole_paths, pf::DecodeOptions{.scloffs = true});
+    const std::vector<fs::path> p0{dir / "b0.sf"};
+    const std::vector<fs::path> p1{dir / "b1.sf"};
+    const std::vector<fs::path> p2{dir / "b2.sf"};
+    const std::vector<fs::path> p3{dir / "b3.sf"};
+    pf::SearchStream s0(p0, pf::DecodeOptions{.scloffs = true});
+    pf::SearchStream s1(p1, pf::DecodeOptions{.scloffs = true});
+    pf::SearchStream s2(p2, pf::DecodeOptions{.scloffs = true});
+    pf::SearchStream s3(p3, pf::DecodeOptions{.scloffs = true});
+    // Pass bands in scrambled order to verify automatic frequency sorting.
+    std::array<pf::SearchStream*, 4> scrambled{&s2, &s0, &s3, &s1};
+
+    for (const bool dedisperse : {true, false}) {
+        const auto single_band = fixture_band(fixture, dedisperse);
+        const auto win =
+            pf::centred_window(base_start, burst_mjd, BurstFixture::kObsFreq,
+                               128, 32, single_band);
+        const auto ref = fold(whole, win, single_band);
+
+        const auto plan =
+            pf::make_multiband_plan(scrambled, fixture.dm, dedisperse);
+        REQUIRE(plan.gap_channels == 0U);
+        REQUIRE(plan.band.frequencies.size() == 8U);
+        CHECK(plan.band.centre_frequency ==
+              Catch::Approx(BurstFixture::kObsFreq));
+        CHECK(plan.band.bandwidth == Catch::Approx(BurstFixture::kObsBw));
+        CHECK(plan.weights == std::vector<float>(8U, 1.0F));
+
+        const auto win_start = pf::multiband_window_start_for_toa(
+            plan, burst_mjd, BurstFixture::kObsFreq, 128);
+        std::vector<float> got(ref.size());
+        pf::fold_multiband_window(plan, win_start, 128, 32, got);
+        CHECK(got == ref);
+    }
+
+    // 2. Non-zero fractional-sample per-band STT_OFFS shifts (as on Effelsberg
+    // UBB) align every sub-band's burst into the exact centre bin nbin/2.
+    fixture.write_subband(dir / "sh0.sf", 0, fixture.nrows, 0, 2, 0.0053);
+    fixture.write_subband(dir / "sh1.sf", 0, fixture.nrows, 2, 2, -0.0032);
+    fixture.write_subband(dir / "sh2.sf", 0, fixture.nrows, 4, 2, 0.0000);
+    fixture.write_subband(dir / "sh3.sf", 0, fixture.nrows, 6, 2, 0.0117);
+    const std::vector<fs::path> sp0{dir / "sh0.sf"};
+    const std::vector<fs::path> sp1{dir / "sh1.sf"};
+    const std::vector<fs::path> sp2{dir / "sh2.sf"};
+    const std::vector<fs::path> sp3{dir / "sh3.sf"};
+    pf::SearchStream ss0(sp0, pf::DecodeOptions{.scloffs = true});
+    pf::SearchStream ss1(sp1, pf::DecodeOptions{.scloffs = true});
+    pf::SearchStream ss2(sp2, pf::DecodeOptions{.scloffs = true});
+    pf::SearchStream ss3(sp3, pf::DecodeOptions{.scloffs = true});
+    std::array<pf::SearchStream*, 4> shifted{&ss3, &ss1, &ss0, &ss2};
+    const auto sh_plan  = pf::make_multiband_plan(shifted, fixture.dm, true);
+    const auto sh_start = pf::multiband_window_start_for_toa(
+        sh_plan, burst_mjd, BurstFixture::kObsFreq, 128);
+    constexpr std::uint32_t kNbin = 32;
+    std::vector<float> sh_amps(std::size_t{4} * 8U * kNbin);
+    pf::fold_multiband_window(sh_plan, sh_start, 128, kNbin, sh_amps);
+    // Burst must peak at bin kNbin/2 (bin 16) in AA/BB of EVERY channel 0..7!
+    for (std::size_t pol = 0; pol < 2U; ++pol) {
+        for (std::size_t chan = 0; chan < 8U; ++chan) {
+            const auto base    = ((pol * 8U) + chan) * kNbin;
+            const auto peak_it = std::max_element(
+                sh_amps.begin() + static_cast<std::ptrdiff_t>(base),
+                sh_amps.begin() + static_cast<std::ptrdiff_t>(base + kNbin));
+            const auto peak_bin = static_cast<std::size_t>(
+                peak_it -
+                (sh_amps.begin() + static_cast<std::ptrdiff_t>(base)));
+            CHECK(peak_bin == kNbin / 2U);
+        }
+    }
+
+    // 3. Missing middle sub-band fills gap channels with zero weight and
+    // preserves uniform OBSFREQ/OBSBW/DAT_FREQ in write_fold_archive.
+    std::array<pf::SearchStream*, 3> gapped{&s0, &s2, &s3};
+    const auto gap_plan = pf::make_multiband_plan(gapped, fixture.dm, true);
+    CHECK(gap_plan.gap_channels == 2U);
+    CHECK(gap_plan.band.frequencies.size() == 8U);
+    CHECK(gap_plan.weights == std::vector<float>{1, 1, 0, 0, 1, 1, 1, 1});
+    const auto gap_start = pf::multiband_window_start_for_toa(
+        gap_plan, burst_mjd, BurstFixture::kObsFreq, 128);
+    std::vector<float> gap_amps(std::size_t{4} * 8U * kNbin);
+    pf::fold_multiband_window(gap_plan, gap_start, 128, kNbin, gap_amps);
+    // Gap channels (2, 3) are identically zero across all pols/bins.
+    for (std::size_t pol = 0; pol < 4U; ++pol) {
+        for (const std::size_t chan : {std::size_t{2}, std::size_t{3}}) {
+            const auto base = ((pol * 8U) + chan) * kNbin;
+            for (std::size_t bin = 0; bin < kNbin; ++bin) {
+                CHECK(gap_amps[base + bin] == 0.0F);
+            }
+        }
+    }
+    const auto gap_ar = dir / "gapped.ar";
+    pf::FoldArchiveSpec spec;
+    spec.input_primary    = s0.file(0).table().primary;
+    spec.input_subint     = s0.file(0).table().subint;
+    const auto timing     = pf::window_timing_at(gap_start, 128, rate);
+    spec.start            = timing.start;
+    spec.period           = timing.period;
+    spec.tsubint          = timing.tsubint;
+    spec.offs_sub         = timing.offs_sub;
+    spec.nbin             = kNbin;
+    spec.nchan            = 8U;
+    spec.npol             = 4U;
+    spec.pol_type         = "AABBCRCI";
+    spec.dm               = fixture.dm;
+    spec.dedispersed      = true;
+    spec.centre_frequency = gap_plan.band.centre_frequency;
+    spec.bandwidth        = gap_plan.band.bandwidth;
+    spec.frequencies      = gap_plan.band.frequencies;
+    spec.weights          = gap_plan.weights;
+    pf::write_fold_archive(gap_ar, spec, gap_amps);
+    const psrio::detail::ReadFile gap_file(gap_ar);
+    const pf::detail::Source gap_source(gap_file);
+    const auto parsed = pf::detail::parse_search(gap_source, gap_ar.string());
+    CHECK(parsed.primary.number("OBSFREQ") ==
+          Catch::Approx(BurstFixture::kObsFreq));
+    CHECK(parsed.primary.number("OBSBW") ==
+          Catch::Approx(BurstFixture::kObsBw));
+    CHECK(parsed.primary.integer("OBSNCHAN") == 8);
+
+    // 4. Overlapping sub-bands are rejected.
+    fixture.write_subband(dir / "overlap.sf", 0, fixture.nrows, 1, 2);
+    const std::vector<fs::path> ov_paths{dir / "overlap.sf"};
+    pf::SearchStream s_ov(ov_paths, pf::DecodeOptions{.scloffs = true});
+    std::array<pf::SearchStream*, 2> overlapping{&s0, &s_ov};
+    CHECK_THROWS_AS(pf::make_multiband_plan(overlapping, fixture.dm, true),
+                    psrio::FormatError);
+}
