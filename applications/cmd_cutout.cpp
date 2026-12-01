@@ -16,6 +16,7 @@
 #include <psrio/formats/psrfits.hpp>
 #include <psrio/formats/psrfits/archive.hpp>
 #include <psrio/formats/psrfits/extract.hpp>
+#include <psrio/formats/psrfits/table.hpp>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -168,22 +169,28 @@ void run_cutout(const CutoutOptions& opts, const Context& ctx) {
         const auto freq  = toa_frequency(opts.toa_freq, band);
         const auto range = psrfits::usable_toa_range(
             stream_start, freq, nsamples, band, stream.nsamples());
+        const auto range_suffix = [&]() -> std::string {
+            if (!range.has_value()) {
+                return {};
+            }
+            return fmt::format("; usable --toa range is {} .. {}",
+                               psrfits::format_mjd(range->earliest),
+                               psrfits::format_mjd(range->latest));
+        };
         try {
             window = psrfits::centred_window(stream_start, toa, freq, nsamples,
                                              opts.nbin, band);
         } catch (const ValidationError&) {
             throw ValidationError(fmt::format(
                 "psrio: --toa {} (at --toa-freq {}) starts the window before "
-                "the data; usable --toa range is {} .. {}",
-                *opts.toa, opts.toa_freq, psrfits::format_mjd(range->earliest),
-                psrfits::format_mjd(range->latest)));
+                "the data{}",
+                *opts.toa, opts.toa_freq, range_suffix()));
         }
         if (window.first > max_first) {
             throw ValidationError(fmt::format(
                 "psrio: --toa {} (at --toa-freq {}) extends past the end of "
-                "the data; usable --toa range is {} .. {}",
-                *opts.toa, opts.toa_freq, psrfits::format_mjd(range->earliest),
-                psrfits::format_mjd(range->latest)));
+                "the data{}",
+                *opts.toa, opts.toa_freq, range_suffix()));
         }
     } else {
         // -S is the band-centre arrival time of the window start. With -K,
