@@ -433,7 +433,7 @@ private:
 
     void init_metadata(const SearchFile& first);
     void ensure_lazy_file(std::size_t idx);
-    void prefetch_window(std::size_t from_idx);
+    void prefetch_window(std::size_t from_idx, std::uint64_t first_local = 0);
     void publish_progress(std::size_t idx) const noexcept;
     [[nodiscard]] std::size_t index_at(std::uint64_t sample) const;
 
@@ -553,13 +553,15 @@ inline void SearchStream::ensure_lazy_file(std::size_t idx) {
     entry.reader.emplace(std::move(reader));
 }
 
-inline void SearchStream::prefetch_window(std::size_t from_idx) {
+inline void SearchStream::prefetch_window(std::size_t from_idx,
+                                          std::uint64_t first_local) {
     const auto end = std::min(from_idx + m_prefetch_files, m_files.size());
     for (std::size_t k = from_idx; k < end; ++k) {
         if (m_lazy) {
             ensure_lazy_file(k);
         }
-        m_files[k].open_reader().prefetch_start();
+        m_files[k].open_reader().prefetch_start(k == from_idx ? first_local
+                                                              : 0U);
     }
 }
 
@@ -843,14 +845,14 @@ inline std::uint64_t SearchStream::read_across(std::uint64_t count,
             if (m_current_idx >= m_files.size()) {
                 break;
             }
-            const auto idx = m_current_idx;
-            prefetch_window(idx);
+            const auto idx   = m_current_idx;
+            const auto local = (m_sample + done) - m_files[idx].first;
+            prefetch_window(idx, local);
             auto& file = m_files[idx];
             auto& cur  = file.open_reader();
             publish_progress(idx);
-            const auto local = (m_sample + done) - file.first;
-            const auto room  = file.count - local;
-            const auto take  = std::min(room, count - done);
+            const auto room = file.count - local;
+            const auto take = std::min(room, count - done);
             cur.seek(local);
             const auto piece =
                 dest.subspan(static_cast<std::size_t>(done * per_sample),
@@ -888,14 +890,14 @@ inline std::uint64_t SearchStream::read_across(std::uint64_t count,
     const auto to_read = std::min(count, m_nsamples - m_sample);
     std::uint64_t done = 0;
     while (done < to_read) {
-        const auto idx = index_at(m_sample + done);
-        m_last_index   = idx;
-        prefetch_window(idx);
-        auto& file       = m_files[idx];
-        auto& cur        = file.open_reader();
-        const auto local = (m_sample + done) - file.first;
-        const auto room  = file.count - local;
-        const auto take  = std::min(room, to_read - done);
+        const auto idx   = index_at(m_sample + done);
+        m_last_index     = idx;
+        const auto local = (m_sample + done) - m_files[idx].first;
+        prefetch_window(idx, local);
+        auto& file      = m_files[idx];
+        auto& cur       = file.open_reader();
+        const auto room = file.count - local;
+        const auto take = std::min(room, to_read - done);
         cur.seek(local);
         const auto piece =
             dest.subspan(static_cast<std::size_t>(done * per_sample),

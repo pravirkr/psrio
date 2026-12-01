@@ -654,6 +654,10 @@ TEST_CASE("SearchFile reads the same samples with and without read-ahead",
     streamed.seek(10);
     CHECK(streamed.read_samples<float>(300) == slice(10, 300));
     streamed.release_buffers();
+    streamed.prefetch_start(200);
+    streamed.seek(200);
+    CHECK(streamed.read_samples<float>(64) == slice(200, 64));
+    streamed.release_buffers();
     streamed.seek(0);
     CHECK(streamed.read_samples<float>(total) == expected);
 

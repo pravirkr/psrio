@@ -392,9 +392,9 @@ public:
         m_read_ahead_blocks = std::max<std::size_t>(blocks, 1U);
     }
 
-    /// Start streaming DATA from the beginning of this file on a background
-    /// thread before the first read_samples() call.
-    void prefetch_start();
+    /// Start streaming DATA from @p start_sample on a background thread
+    /// before the first read_samples() call.
+    void prefetch_start(std::uint64_t start_sample = 0);
 
     /// Free the staging buffers, for example once a stream has moved past
     /// this file. A later read allocates them again.
@@ -1339,7 +1339,9 @@ inline SearchFile::Staged SearchFile::stage(std::uint64_t isub,
     }
     // Other layouts interleave time with the other axes: read the row.
     m_stage.resize(static_cast<std::size_t>(range.nbytes));
-    if (m_ahead != nullptr && !m_ahead->covers(range.offset, range.nbytes)) {
+    if (m_ahead != nullptr &&
+        (!m_ahead->covers(range.offset, range.nbytes) ||
+         (range.offset - m_ahead->position()) > m_ahead->window_bytes())) {
         m_ahead.reset();
     }
     // Time-major rows stored in the table stream through m_ahead.
@@ -1371,13 +1373,23 @@ inline void SearchFile::start_read_ahead(std::uint64_t offset) {
         m_read_ahead_blocks);
 }
 
-inline void SearchFile::prefetch_start() {
-    if (!m_prefetch || !m_layout.fast || m_data.heap || m_ahead != nullptr ||
-        m_table.nrows == 0U) {
+inline void SearchFile::prefetch_start(std::uint64_t start_sample) {
+    if (!m_prefetch || !m_layout.fast || m_data.heap || m_table.nrows == 0U) {
         return;
     }
-    const auto first = data_range(0U);
-    start_read_ahead(first.offset);
+    const auto isub = std::min(start_sample / m_nsblk, m_table.nrows - 1U);
+    const auto isamp =
+        start_sample / m_nsblk < m_table.nrows ? start_sample % m_nsblk : 0U;
+    const auto stride = m_data_bytes / m_nsblk;
+    const auto offset = data_range(isub).offset + (isamp * stride);
+    if (m_ahead != nullptr) {
+        if (m_ahead->covers(offset, 0U) &&
+            (offset - m_ahead->position()) <= m_ahead->window_bytes()) {
+            return;
+        }
+        m_ahead.reset();
+    }
+    start_read_ahead(offset);
 }
 
 inline void SearchFile::set_prefetch(bool enable) {

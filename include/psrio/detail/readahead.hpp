@@ -76,6 +76,14 @@ public:
                nbytes <= m_end - offset;
     }
 
+    /// Byte offset of the next unconsumed read.
+    [[nodiscard]] std::uint64_t position() const noexcept { return m_position; }
+
+    /// Maximum bytes buffered ahead of the caller (`depth * block_bytes`).
+    [[nodiscard]] std::uint64_t window_bytes() const noexcept {
+        return m_depth * m_block;
+    }
+
     /// Copy the bytes at @p offset into @p dest, waiting for them to be read.
     /// Offsets must not move backward between calls.
     /// @throws ValidationError if the range is not covered.
