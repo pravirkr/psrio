@@ -35,7 +35,7 @@ Add `psrio` directly from GitHub using [CPM.cmake](https://github.com/cpm-cmake/
 CPMAddPackage(
   NAME psrio
   GITHUB_REPOSITORY pravirkr/psrio
-  GIT_TAG v0.6.0  # Or a specific branch/commit
+  GIT_TAG v0.7.0  # Or a specific branch/commit
 )
 
 target_link_libraries(my_downstream_target PRIVATE psrio::psrio)
@@ -53,7 +53,7 @@ include(FetchContent)
 FetchContent_Declare(
   psrio
   GIT_REPOSITORY https://github.com/pravirkr/psrio.git
-  GIT_TAG v0.6.0  # Or a specific branch/commit
+  GIT_TAG v0.7.0  # Or a specific branch/commit
 )
 
 FetchContent_MakeAvailable(psrio)
@@ -295,7 +295,11 @@ int main() {
 
 GUPPI RAW and DADA files model `concepts::BasebandReader`. `BasebandSource` erases either one. `read_block` copies canonical time-major voltages (`[time][antenna][channel][polarization][component]`). `read_samples` unpacks them into a caller buffer.
 
-`GuppiReader::open` takes every file in a Breakthrough Listen set. Files that share `OBSFREQ` are one band continued in time. Files with different `OBSFREQ` are stitched into one channel axis, ordered by the lowest channel frequency. Each file keeps its own channel order.
+`GuppiReader::open` takes every file in a Breakthrough Listen set. Files that share `OBSFREQ` are one band continued in time. Files with different `OBSFREQ` are stitched into one channel axis: bands run from the lowest frequency up when `CHAN_BW` is positive, and from the highest down when it is negative. Each file keeps its own channel order.
+
+Stitched bands are aligned on `PKTIDX` and trimmed to the time span they all cover, and they must meet in frequency (`BasebandOpenOptions{.require_contiguous = false}` turns that check off). `freq_range_mhz` keeps only channels centred in a range; GUPPI then never reads the other channels' bytes. Files are indexed from a few header reads, read with `pread`, and at most two per band are open at once; each block's cached pages are dropped once read (`drop_cache`). `nthreads` lets `read_groups` read bands at once.
+
+For coherent search, `read_groups(n, {.frequency_ascending = false}, groups)` fills one `FTPRI` buffer per band in recorded order with no reordering; `group_nchans()` gives their sizes and `native_block_nsamps()` the recorded block length. Each channel spans `n` samples even on a short read at the end, whose tail is zero. `gap_spans(start, count)` lists samples zero-filled for lost packets.
 
 ```cpp
 #include <psrio/psrio.hpp>

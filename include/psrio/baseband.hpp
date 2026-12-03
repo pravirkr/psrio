@@ -20,11 +20,14 @@
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -42,11 +45,21 @@ enum class VoltageOrder : std::uint8_t {
     kFreqMajor, ///< `[channel][time][pol][real, imag]` (`FTPRI`)
 };
 
-/// How `read_voltages` lays out one coherent-dedispersion block.
+/// How `read_voltages` and `read_groups` lay out one block.
 struct VoltageRead {
     VoltageOrder order{VoltageOrder::kFreqMajor};
-    /// Channel 0 is the lowest frequency. A negative `foff` reverses each band.
+    /// true: channel 0 is the lowest frequency, so a negative `foff` reverses
+    /// each band and the band order. false: the recorded channel and band
+    /// order is kept (channel 0 at `fch1`), which needs no reordering.
     bool frequency_ascending{true};
+};
+
+/// Samples `[start, start + count)` of a stream.
+struct SampleSpan {
+    std::uint64_t start{0};
+    std::uint64_t count{0};
+
+    bool operator==(const SampleSpan&) const = default;
 };
 
 /**
@@ -135,6 +148,17 @@ namespace concepts {
  * The sample cursor counts time. `read_block` copies canonical packed bytes:
  * `[time][antenna][channel][polarization][component]`. `read_samples` unpacks
  * that same layout. A complex stream rejects a real destination.
+ *
+ * `read_groups` fills one buffer per frequency group (one per stitched band,
+ * in the order `group_nchans` reports) without joining them. Each buffer
+ * must hold at least `nsamps * group_bytes_per_sample` bytes; only that
+ * prefix is written. In `FTPRI` order each channel spans `nsamps` samples.
+ * On a short read at the end of the stream, samples `[got, nsamps)` of every
+ * channel are zero. `native_block_nsamps` is the recorded block length in
+ * samples (0 for a continuous stream). `select_channels(begin, end)` keeps
+ * channels `[begin, end)` in recorded order and resets the cursor.
+ * `gap_spans(start, count)` lists the samples in `[start, start + count)` that
+ * the reader zero-fills because the recorder lost them, sorted and disjoint.
  */
 template <typename R>
 concept BasebandReader = requires(R& reader,
@@ -147,7 +171,8 @@ concept BasebandReader = requires(R& reader,
                                   std::span<std::int16_t> i16s,
                                   std::span<std::complex<float>> cfloats,
                                   std::span<std::complex<std::int8_t>> ci8s,
-                                  std::span<std::complex<std::int16_t>> ci16s) {
+                                  std::span<std::complex<std::int16_t>> ci16s,
+                                  std::span<std::span<std::byte>> groups) {
     { reader_const.header() } -> std::same_as<const BasebandHeader&>;
     { reader_const.npol() } -> std::same_as<std::uint64_t>;
     { reader_const.nchan() } -> std::same_as<std::uint64_t>;
@@ -184,6 +209,25 @@ concept BasebandReader = requires(R& reader,
     { reader.read_samples(count, cfloats) } -> std::same_as<std::uint64_t>;
     { reader.read_samples(count, ci8s) } -> std::same_as<std::uint64_t>;
     { reader.read_samples(count, ci16s) } -> std::same_as<std::uint64_t>;
+    { reader_const.num_groups() } -> std::same_as<std::size_t>;
+    {
+        reader_const.group_nchans(VoltageRead{})
+    } -> std::same_as<std::vector<std::uint64_t>>;
+    { reader_const.native_block_nsamps() } -> std::same_as<std::uint64_t>;
+    { reader.read_native(count, bytes) } -> std::same_as<std::uint64_t>;
+    {
+        reader.read_groups(count, VoltageRead{}, groups)
+    } -> std::same_as<std::uint64_t>;
+    { reader.read_groups(count, groups) } -> std::same_as<std::uint64_t>;
+    {
+        reader.read_groups(count, VoltageRead{})
+    } -> std::same_as<std::vector<std::vector<std::byte>>>;
+    { reader_const.dropped_packets() } -> std::same_as<std::uint64_t>;
+    { reader_const.dropped_samples() } -> std::same_as<std::uint64_t>;
+    { reader.select_channels(count, count) };
+    {
+        reader_const.gap_spans(count, count)
+    } -> std::same_as<std::vector<SampleSpan>>;
 };
 
 } // namespace concepts
@@ -242,6 +286,86 @@ inline void require_dual_pol_bytes(std::uint64_t nsamps,
             "and 2-, 4-, or 8-bit complex samples");
     }
     require_block(nsamps, dest, stride);
+}
+
+/// Sort spans and join the ones that overlap or touch.
+inline std::vector<SampleSpan> merge_spans(std::vector<SampleSpan> spans) {
+    std::ranges::sort(spans, {}, &SampleSpan::start);
+    std::vector<SampleSpan> out;
+    for (const auto& span : spans) {
+        if (span.count == 0U) {
+            continue;
+        }
+        if (!out.empty() && span.start <= out.back().start + out.back().count) {
+            const auto end   = std::max(out.back().start + out.back().count,
+                                        span.start + span.count);
+            out.back().count = end - out.back().start;
+        } else {
+            out.push_back(span);
+        }
+    }
+    return out;
+}
+
+/// The first `nsamps * stride` bytes of a group buffer, which must fit.
+inline std::span<std::byte> group_dest(std::span<std::byte> dest,
+                                       std::uint64_t nsamps,
+                                       std::uint64_t stride) {
+    if (nsamps > 0U &&
+        stride > (std::numeric_limits<std::uint64_t>::max() / nsamps)) {
+        throw ValidationError("psrio: requested sample block is too large");
+    }
+    const auto needed = nsamps * stride;
+    if (dest.size() < needed) {
+        throw ValidationError("psrio: dest_groups buffer is too small");
+    }
+    return dest.first(static_cast<std::size_t>(needed));
+}
+
+/// Zeroes samples `[got, nsamps)` of every channel of a voltage block holding
+/// `slot` bytes per channel and sample.
+inline void zero_voltage_tail(std::span<std::byte> dest,
+                              std::uint64_t nchan,
+                              std::uint64_t nsamps,
+                              std::uint64_t got,
+                              std::uint64_t slot,
+                              bool freq_major) {
+    if (got >= nsamps || nchan == 0U || slot == 0U) {
+        return;
+    }
+    if (!freq_major) {
+        const auto from = static_cast<std::size_t>(got * nchan * slot);
+        std::memset(dest.data() + from, 0, dest.size() - from);
+        return;
+    }
+    for (std::uint64_t channel = 0; channel < nchan; ++channel) {
+        std::memset(dest.data() + static_cast<std::size_t>(
+                                      ((channel * nsamps) + got) * slot),
+                    0, static_cast<std::size_t>((nsamps - got) * slot));
+    }
+}
+
+/// Copies a `got`-sample voltage block into one laid out for `nsamps`
+/// samples, zeroing the rest.
+inline void spread_voltage_block(std::span<const std::byte> packed,
+                                 std::span<std::byte> dest,
+                                 std::uint64_t nchan,
+                                 std::uint64_t got,
+                                 std::uint64_t nsamps,
+                                 std::uint64_t slot,
+                                 bool freq_major) {
+    if (!freq_major) {
+        std::memcpy(dest.data(), packed.data(),
+                    static_cast<std::size_t>(got * nchan * slot));
+    } else {
+        for (std::uint64_t channel = 0; channel < nchan; ++channel) {
+            std::memcpy(
+                dest.data() + static_cast<std::size_t>(channel * nsamps * slot),
+                packed.data() + static_cast<std::size_t>(channel * got * slot),
+                static_cast<std::size_t>(got * slot));
+        }
+    }
+    zero_voltage_tail(dest, nchan, nsamps, got, slot, freq_major);
 }
 
 } // namespace detail
@@ -426,32 +550,93 @@ public:
 
     [[nodiscard]] static std::size_t num_groups() noexcept { return 1; }
 
+    /// Keep channels `[begin, end)`. The samples are copied once into a
+    /// buffer this reader owns. Resets the cursor.
+    void select_channels(std::uint64_t begin, std::uint64_t end) {
+        if (begin >= end || end > m_header.nchan) {
+            throw ValidationError("psrio: channel selection is out of range");
+        }
+        const auto per_channel_bits =
+            m_header.npol * static_cast<std::uint64_t>(m_header.ndim) *
+            static_cast<std::uint64_t>(detail::component_bits(m_header.nbit));
+        if (per_channel_bits % 8U != 0U) {
+            throw ValidationError("psrio: channel selection needs whole bytes "
+                                  "per channel");
+        }
+        const auto channel_bytes = per_channel_bits / 8U;
+        const auto antenna_bytes = m_header.nchan * channel_bytes;
+        const auto keep_bytes    = (end - begin) * channel_bytes;
+        const auto rows          = m_header.nsamples * m_header.nants;
+        std::vector<std::byte> kept(
+            static_cast<std::size_t>(rows * keep_bytes));
+        for (std::uint64_t row = 0; row < rows; ++row) {
+            std::memcpy(kept.data() +
+                            static_cast<std::size_t>(row * keep_bytes),
+                        m_bytes.data() +
+                            static_cast<std::size_t>((row * antenna_bytes) +
+                                                     (begin * channel_bytes)),
+                        static_cast<std::size_t>(keep_bytes));
+        }
+        m_header.fch1 += static_cast<double>(begin) * m_header.foff;
+        m_header.nchan = end - begin;
+        m_header.bandwidth =
+            std::abs(m_header.foff) * static_cast<double>(m_header.nchan);
+        m_header.center_frequency =
+            m_header.fch1 +
+            (m_header.foff * (static_cast<double>(m_header.nchan) - 1.0) / 2.0);
+        m_owned  = std::move(kept);
+        m_bytes  = m_owned;
+        m_sample = 0;
+        init();
+    }
+
+    [[nodiscard]] std::vector<std::uint64_t>
+    group_nchans(VoltageRead /*how*/ = {}) const {
+        return {m_header.nchan};
+    }
+
+    [[nodiscard]] static std::uint64_t native_block_nsamps() noexcept {
+        return 0;
+    }
+
     std::uint64_t read_native(std::uint64_t count, std::span<std::byte> dest) {
         return read_block(count, dest);
     }
 
-    std::uint64_t read_groups(std::uint64_t count,
+    std::uint64_t read_groups(std::uint64_t nsamps,
+                              VoltageRead how,
                               std::span<std::span<std::byte>> dest_groups) {
         if (dest_groups.size() != 1U) {
             throw ValidationError(
                 "psrio: dest_groups size must match num_groups()");
         }
-        return read_voltages(count,
-                             VoltageRead{
-                                 .order = VoltageOrder::kFreqMajor,
-                                 .frequency_ascending = true,
-                             },
-                             dest_groups[0]);
+        const auto dest = detail::group_dest(dest_groups[0], nsamps, m_stride);
+        const auto got  = read_voltages(nsamps, how, dest);
+        detail::zero_voltage_tail(dest, m_header.nchan, nsamps, got,
+                                  static_cast<std::uint64_t>(m_header.nbit) *
+                                      4U / 8U,
+                                  how.order == VoltageOrder::kFreqMajor);
+        return got;
+    }
+
+    std::uint64_t read_groups(std::uint64_t nsamps,
+                              std::span<std::span<std::byte>> dest_groups) {
+        return read_groups(nsamps, VoltageRead{}, dest_groups);
     }
 
     [[nodiscard]] std::vector<std::vector<std::byte>>
-    read_groups(std::uint64_t count) {
+    read_groups(std::uint64_t nsamps, VoltageRead how = {}) {
         std::vector<std::vector<std::byte>> buffers(1);
-        buffers[0].resize(static_cast<std::size_t>(count * m_stride));
+        buffers[0].resize(static_cast<std::size_t>(nsamps * m_stride));
         std::array<std::span<std::byte>, 1> group_array{buffers[0]};
         const std::span<std::span<std::byte>> spans(group_array.data(), 1);
-        read_groups(count, spans);
+        read_groups(nsamps, how, spans);
         return buffers;
+    }
+
+    [[nodiscard]] static std::vector<SampleSpan>
+    gap_spans(std::uint64_t /*start*/, std::uint64_t /*count*/) {
+        return {};
     }
 
     [[nodiscard]] static std::uint64_t dropped_packets() noexcept { return 0; }
@@ -612,18 +797,37 @@ public:
 
     [[nodiscard]] std::size_t num_groups() const { return impl().num_groups(); }
 
+    [[nodiscard]] std::vector<std::uint64_t>
+    group_nchans(VoltageRead how = {}) const {
+        return impl().group_nchans(how);
+    }
+
+    [[nodiscard]] std::uint64_t native_block_nsamps() const {
+        return impl().native_block_nsamps();
+    }
+
+    void select_channels(std::uint64_t begin, std::uint64_t end) {
+        impl().select_channels(begin, end);
+    }
+
     std::uint64_t read_native(std::uint64_t count, std::span<std::byte> dest) {
         return impl().read_native(count, dest);
     }
 
-    std::uint64_t read_groups(std::uint64_t count,
+    std::uint64_t read_groups(std::uint64_t nsamps,
+                              VoltageRead how,
                               std::span<std::span<std::byte>> dest_groups) {
-        return impl().read_groups(count, dest_groups);
+        return impl().read_groups(nsamps, how, dest_groups);
+    }
+
+    std::uint64_t read_groups(std::uint64_t nsamps,
+                              std::span<std::span<std::byte>> dest_groups) {
+        return impl().read_groups(nsamps, VoltageRead{}, dest_groups);
     }
 
     [[nodiscard]] std::vector<std::vector<std::byte>>
-    read_groups(std::uint64_t count) {
-        return impl().read_groups(count);
+    read_groups(std::uint64_t nsamps, VoltageRead how = {}) {
+        return impl().read_groups(nsamps, how);
     }
 
     [[nodiscard]] std::uint64_t dropped_packets() const {
@@ -632,6 +836,11 @@ public:
 
     [[nodiscard]] std::uint64_t dropped_samples() const {
         return impl().dropped_samples();
+    }
+
+    [[nodiscard]] std::vector<SampleSpan> gap_spans(std::uint64_t start,
+                                                    std::uint64_t count) const {
+        return impl().gap_spans(start, count);
     }
 
 private:
@@ -689,17 +898,25 @@ private:
                      std::span<std::complex<std::int8_t>> dest) = 0;
         virtual std::uint64_t
         read_samples(std::uint64_t count,
-                     std::span<std::complex<std::int16_t>> dest)     = 0;
-        [[nodiscard]] virtual std::size_t num_groups() const         = 0;
+                     std::span<std::complex<std::int16_t>> dest) = 0;
+        [[nodiscard]] virtual std::size_t num_groups() const     = 0;
+        [[nodiscard]] virtual std::vector<std::uint64_t>
+        group_nchans(VoltageRead how) const                             = 0;
+        [[nodiscard]] virtual std::uint64_t native_block_nsamps() const = 0;
+        virtual void select_channels(std::uint64_t begin,
+                                     std::uint64_t end)                 = 0;
         virtual std::uint64_t read_native(std::uint64_t count,
-                                          std::span<std::byte> dest) = 0;
+                                          std::span<std::byte> dest)    = 0;
         virtual std::uint64_t
-        read_groups(std::uint64_t count,
+        read_groups(std::uint64_t nsamps,
+                    VoltageRead how,
                     std::span<std::span<std::byte>> dest_groups) = 0;
         virtual std::vector<std::vector<std::byte>>
-        read_groups(std::uint64_t count)                            = 0;
+        read_groups(std::uint64_t nsamps, VoltageRead how)          = 0;
         [[nodiscard]] virtual std::uint64_t dropped_packets() const = 0;
         [[nodiscard]] virtual std::uint64_t dropped_samples() const = 0;
+        [[nodiscard]] virtual std::vector<SampleSpan>
+        gap_spans(std::uint64_t start, std::uint64_t count) const = 0;
 
     protected:
         Concept() = default;
@@ -811,24 +1028,39 @@ private:
         [[nodiscard]] std::size_t num_groups() const override {
             return m_reader.num_groups();
         }
+        [[nodiscard]] std::vector<std::uint64_t>
+        group_nchans(VoltageRead how) const override {
+            return m_reader.group_nchans(how);
+        }
+        [[nodiscard]] std::uint64_t native_block_nsamps() const override {
+            return m_reader.native_block_nsamps();
+        }
+        void select_channels(std::uint64_t begin, std::uint64_t end) override {
+            m_reader.select_channels(begin, end);
+        }
         std::uint64_t read_native(std::uint64_t count,
                                   std::span<std::byte> dest) override {
             return m_reader.read_native(count, dest);
         }
         std::uint64_t
-        read_groups(std::uint64_t count,
+        read_groups(std::uint64_t nsamps,
+                    VoltageRead how,
                     std::span<std::span<std::byte>> dest_groups) override {
-            return m_reader.read_groups(count, dest_groups);
+            return m_reader.read_groups(nsamps, how, dest_groups);
         }
         std::vector<std::vector<std::byte>>
-        read_groups(std::uint64_t count) override {
-            return m_reader.read_groups(count);
+        read_groups(std::uint64_t nsamps, VoltageRead how) override {
+            return m_reader.read_groups(nsamps, how);
         }
         [[nodiscard]] std::uint64_t dropped_packets() const override {
             return m_reader.dropped_packets();
         }
         [[nodiscard]] std::uint64_t dropped_samples() const override {
             return m_reader.dropped_samples();
+        }
+        [[nodiscard]] std::vector<SampleSpan>
+        gap_spans(std::uint64_t start, std::uint64_t count) const override {
+            return m_reader.gap_spans(start, count);
         }
 
         R m_reader;
@@ -870,33 +1102,97 @@ highest_channel_frequency(const BasebandHeader& header) {
     return std::max(header.fch1, last);
 }
 
+/// Options for opening a set of baseband files as one stream.
+struct BasebandOpenOptions {
+    /// Reject frequency bands that leave a gap or overlap between them.
+    bool require_contiguous{true};
+    /// Keep only channels whose centre frequency lies in `[low, high]` MHz.
+    /// Bands with no such channel are not opened for reading. Empty: keep
+    /// every channel.
+    std::optional<std::pair<double, double>> freq_range_mhz;
+    /// Drop each block's cached file pages once it has been read, so a long
+    /// stream does not fill the page cache (which batch systems may count
+    /// against the job's memory).
+    bool drop_cache{true};
+    /// Threads that may read frequency bands at once (1: serial).
+    std::size_t nthreads{1};
+};
+
+/// Channels `[begin, end)` of `header` whose centre frequency lies in
+/// `[low, high]` MHz, in recorded order. Empty (`begin == end`) if none.
+[[nodiscard]] inline std::pair<std::uint64_t, std::uint64_t>
+channels_in_range(const BasebandHeader& header, double low, double high) {
+    std::uint64_t begin = header.nchan;
+    std::uint64_t end   = 0;
+    for (std::uint64_t channel = 0; channel < header.nchan; ++channel) {
+        const auto centre =
+            header.fch1 + (static_cast<double>(channel) * header.foff);
+        if (centre >= low && centre <= high) {
+            begin = std::min(begin, channel);
+            end   = channel + 1U;
+        }
+    }
+    return begin < end ? std::pair{begin, end} : std::pair{end, end};
+}
+
+/// How `FrequencyStitch` joins its bands.
+struct StitchOptions {
+    /// Reject bands that leave a frequency gap or overlap between them.
+    bool require_contiguous{true};
+    /// Each band's first sample on one shared sample grid (for example from
+    /// packet counters), in the order the bands are given. Empty: derived
+    /// from each band's `tstart`.
+    std::vector<std::int64_t> start_samples;
+    /// Threads `read_groups` may use to read bands at once (1: serial).
+    std::size_t nthreads{1};
+};
+
 /// Several baseband bands read as one stream with a single channel axis.
 ///
 /// When foff >= 0, bands are ordered ascending in frequency.
 /// When foff < 0, bands are ordered descending in frequency so channel 0 is
 /// at the highest sky frequency, maintaining monotonic channel ordering.
+///
+/// Bands may start and end at different times. The stream starts where the
+/// latest band starts and ends where the earliest band ends; each band is
+/// read from its own offset into that common span.
 class FrequencyStitch {
 public:
-    explicit FrequencyStitch(std::vector<BasebandSource> bands) {
+    explicit FrequencyStitch(std::vector<BasebandSource> bands,
+                             StitchOptions options = {}) {
         if (bands.empty()) {
             throw ValidationError("psrio: frequency stitch needs a band");
         }
-        if (bands.front().header().foff < 0.0) {
-            std::ranges::stable_sort(bands, [](const BasebandSource& left,
-                                               const BasebandSource& right) {
-                return highest_channel_frequency(left.header()) >
-                       highest_channel_frequency(right.header());
-            });
-        } else {
-            std::ranges::stable_sort(bands, [](const BasebandSource& left,
-                                               const BasebandSource& right) {
-                return lowest_channel_frequency(left.header()) <
-                       lowest_channel_frequency(right.header());
-            });
+        if (!options.start_samples.empty() &&
+            options.start_samples.size() != bands.size()) {
+            throw ValidationError(
+                "psrio: stitch start_samples needs one entry per band");
         }
-        const auto& first      = bands.front().header();
-        std::uint64_t channels = 0;
-        for (const auto& band : bands) {
+        std::vector<std::size_t> order(bands.size());
+        for (std::size_t index = 0; index < order.size(); ++index) {
+            order[index] = index;
+        }
+        const bool descending = bands.front().header().foff < 0.0;
+        std::ranges::stable_sort(
+            order, [&](std::size_t left, std::size_t right) {
+                const auto& lhs = bands[left].header();
+                const auto& rhs = bands[right].header();
+                return descending ? highest_channel_frequency(lhs) >
+                                        highest_channel_frequency(rhs)
+                                  : lowest_channel_frequency(lhs) <
+                                        lowest_channel_frequency(rhs);
+            });
+        std::vector<BasebandSource> sorted;
+        std::vector<std::int64_t> starts;
+        sorted.reserve(bands.size());
+        for (const auto index : order) {
+            sorted.push_back(std::move(bands[index]));
+            if (!options.start_samples.empty()) {
+                starts.push_back(options.start_samples[index]);
+            }
+        }
+        const auto& first = sorted.front().header();
+        for (const auto& band : sorted) {
             check_compatible(first, band.header());
             const auto antenna_bits =
                 band.header().nchan * band.header().npol *
@@ -907,19 +1203,70 @@ public:
                 throw ValidationError("psrio: stitched band is not a whole "
                                       "number of bytes per antenna");
             }
-            channels += band.header().nchan;
         }
-        m_header         = first;
-        m_header.nchan   = channels;
-        m_header.order   = BasebandOrder::kTimeMajor;
-        m_header.overlap = 0;
-        m_header.bandwidth =
-            std::abs(m_header.foff) * static_cast<double>(channels);
-        m_header.center_frequency =
-            m_header.fch1 +
-            (m_header.foff * (static_cast<double>(channels) - 1.0) / 2.0);
-        m_stride = m_header.bytes_per_sample();
-        m_bands  = std::move(bands);
+        if (options.require_contiguous) {
+            check_contiguous(sorted);
+        }
+        m_grid    = start_grid(sorted, starts);
+        m_bands   = std::move(sorted);
+        m_threads = std::max<std::size_t>(options.nthreads, 1U);
+        init_span();
+    }
+
+    /// Keep stitched channels `[begin, end)` in recorded order (the order of
+    /// `read_groups` with `frequency_ascending = false`). Bands left with no
+    /// channels are dropped and the common time span is recomputed from the
+    /// rest. Resets the cursor.
+    ///
+    /// If a band refuses its range, the bands narrowed before it stay
+    /// narrowed, every band is kept, and the stitch describes them as they
+    /// are (cursor at the start) before the error propagates.
+    void select_channels(std::uint64_t begin, std::uint64_t end) {
+        if (begin >= end || end > m_header.nchan) {
+            throw ValidationError("psrio: channel selection is out of range");
+        }
+        // Each band's range within itself; empty for bands to drop.
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        ranges.reserve(m_bands.size());
+        std::uint64_t base = 0;
+        for (const auto& band : m_bands) {
+            const auto channels = band.nchan();
+            const auto first    = base;
+            base += channels;
+            const auto lo = std::max(begin, first);
+            const auto hi = std::min(end, base);
+            ranges.emplace_back(lo < hi ? lo - first : 0U,
+                                lo < hi ? hi - first : 0U);
+        }
+        try {
+            for (std::size_t index = 0; index < m_bands.size(); ++index) {
+                const auto [lo, hi] = ranges[index];
+                if (lo < hi && hi - lo != m_bands[index].nchan()) {
+                    m_bands[index].select_channels(lo, hi);
+                }
+            }
+        } catch (...) {
+            init_span();
+            throw;
+        }
+        std::vector<BasebandSource> kept;
+        std::vector<std::int64_t> grid;
+        for (std::size_t index = 0; index < m_bands.size(); ++index) {
+            if (ranges[index].first < ranges[index].second) {
+                kept.push_back(std::move(m_bands[index]));
+                grid.push_back(m_grid[index]);
+            }
+        }
+        m_bands = std::move(kept);
+        m_grid  = std::move(grid);
+        init_span();
+    }
+
+    /// Samples skipped at the start of each band (in stitched band order)
+    /// to reach the common start.
+    [[nodiscard]] const std::vector<std::uint64_t>&
+    band_offsets() const noexcept {
+        return m_offsets;
     }
 
     FrequencyStitch(const FrequencyStitch&)                = delete;
@@ -991,9 +1338,7 @@ public:
             throw ValidationError("psrio: seek is past the readable samples");
         }
         m_sample = sample;
-        for (auto& band : m_bands) {
-            band.seek(sample);
-        }
+        seek_bands(sample);
     }
 
     void rewind() { seek(0); }
@@ -1059,9 +1404,7 @@ public:
                 antenna_offset += band_antenna;
             }
         } catch (...) {
-            for (auto& band : m_bands) {
-                band.seek(origin);
-            }
+            seek_bands(origin);
             m_sample = origin;
             throw;
         }
@@ -1152,9 +1495,7 @@ public:
                 }
             }
         } catch (...) {
-            for (auto& band : m_bands) {
-                band.seek(origin);
-            }
+            seek_bands(origin);
             m_sample = origin;
             throw;
         }
@@ -1207,9 +1548,7 @@ public:
                 value_offset += band_antenna;
             }
         } catch (...) {
-            for (auto& band : m_bands) {
-                band.seek(origin);
-            }
+            seek_bands(origin);
             m_sample = origin;
             throw;
         }
@@ -1231,42 +1570,88 @@ public:
         return m_bands.size();
     }
 
+    /// Channels per group, in the group order `read_groups` uses with `how`.
+    [[nodiscard]] std::vector<std::uint64_t>
+    group_nchans(VoltageRead how = {}) const {
+        std::vector<std::uint64_t> out;
+        out.reserve(m_bands.size());
+        for (std::size_t group = 0; group < m_bands.size(); ++group) {
+            out.push_back(m_bands[band_index(group, how)].nchan());
+        }
+        return out;
+    }
+
+    /// The bands' common block length, or 0 when they differ.
+    [[nodiscard]] std::uint64_t native_block_nsamps() const {
+        const auto first = m_bands.front().native_block_nsamps();
+        for (const auto& band : m_bands) {
+            if (band.native_block_nsamps() != first) {
+                return 0;
+            }
+        }
+        return first;
+    }
+
+    /// One group per band. With `how.frequency_ascending` and a negative
+    /// `foff`, groups run from the lowest band up and each band's channels
+    /// are reversed; otherwise the recorded order is kept.
     std::uint64_t read_groups(std::uint64_t nsamps,
+                              VoltageRead how,
                               std::span<std::span<std::byte>> dest_groups) {
         if (dest_groups.size() != m_bands.size()) {
             throw ValidationError(
                 "psrio: dest_groups size must match num_groups()");
         }
-        const auto take = std::min(nsamps, available());
-        if (take == 0U) {
-            return 0U;
+        const bool freq_major = how.order == VoltageOrder::kFreqMajor;
+        std::vector<std::span<std::byte>> outs(m_bands.size());
+        for (std::size_t group = 0; group < m_bands.size(); ++group) {
+            outs[group] = detail::group_dest(
+                dest_groups[group], nsamps,
+                m_bands[band_index(group, how)].bytes_per_sample());
         }
+        const auto take   = std::min(nsamps, available());
         const auto origin = m_sample;
         try {
-            const bool ascending_bands = (m_header.foff >= 0.0);
-            for (std::size_t i = 0; i < m_bands.size(); ++i) {
-                const std::size_t band_idx =
-                    ascending_bands ? i : (m_bands.size() - 1U - i);
-                auto& band             = m_bands[band_idx];
-                const auto band_stride = band.bytes_per_sample();
-                const auto needed =
-                    static_cast<std::size_t>(take * band_stride);
-                if (dest_groups[i].size() < needed) {
-                    throw ValidationError(
-                        "psrio: dest_group buffer is too small");
+            if (take > 0U && take == nsamps && m_threads > 1U &&
+                m_bands.size() > 1U) {
+                read_groups_parallel(take, how, outs);
+                m_sample = origin + take;
+                return take;
+            }
+            for (std::size_t group = 0; group < m_bands.size(); ++group) {
+                auto& band          = m_bands[band_index(group, how)];
+                const auto channels = band.nchan();
+                const auto slot =
+                    channels == 0U ? 0U : band.bytes_per_sample() / channels;
+                if (take == 0U) {
+                    detail::zero_voltage_tail(outs[group], channels, nsamps, 0,
+                                              slot, freq_major);
+                    continue;
                 }
-                std::span<std::byte> single_group = dest_groups[i];
-                const std::span<std::span<std::byte>> single_span(&single_group,
-                                                                  1);
-                const auto got = band.read_groups(take, single_span);
-                if (got != take) {
+                // A full read lands in place. A short one keeps the nsamps
+                // channel stride by reading into scratch and spreading out.
+                std::span<std::byte> target = outs[group];
+                if (take < nsamps) {
+                    const auto needed = static_cast<std::size_t>(
+                        take * band.bytes_per_sample());
+                    if (m_stitch_scratch.size() < needed) {
+                        m_stitch_scratch.resize(needed);
+                    }
+                    target =
+                        std::span<std::byte>(m_stitch_scratch.data(), needed);
+                }
+                const std::span<std::span<std::byte>> single(&target, 1);
+                if (band.read_groups(take, how, single) != take) {
                     throw FormatError("psrio: baseband band ended early");
+                }
+                if (take < nsamps) {
+                    detail::spread_voltage_block(target, outs[group], channels,
+                                                 take, nsamps, slot,
+                                                 freq_major);
                 }
             }
         } catch (...) {
-            for (auto& band : m_bands) {
-                band.seek(origin);
-            }
+            seek_bands(origin);
             m_sample = origin;
             throw;
         }
@@ -1274,23 +1659,27 @@ public:
         return take;
     }
 
+    std::uint64_t read_groups(std::uint64_t nsamps,
+                              std::span<std::span<std::byte>> dest_groups) {
+        return read_groups(nsamps, VoltageRead{}, dest_groups);
+    }
+
     [[nodiscard]] std::vector<std::vector<std::byte>>
-    read_groups(std::uint64_t nsamps) {
+    read_groups(std::uint64_t nsamps, VoltageRead how = {}) {
         const auto n = m_bands.size();
         std::vector<std::vector<std::byte>> buffers(n);
         std::vector<std::span<std::byte>> spans(n);
-        const bool ascending_bands = (m_header.foff >= 0.0);
-        for (std::size_t i = 0; i < n; ++i) {
-            const std::size_t band_idx =
-                ascending_bands ? i : (m_bands.size() - 1U - i);
-            buffers[i].resize(static_cast<std::size_t>(
-                nsamps * m_bands[band_idx].bytes_per_sample()));
-            spans[i] = std::span<std::byte>(buffers[i]);
+        for (std::size_t group = 0; group < n; ++group) {
+            buffers[group].resize(static_cast<std::size_t>(
+                nsamps * m_bands[band_index(group, how)].bytes_per_sample()));
+            spans[group] = std::span<std::byte>(buffers[group]);
         }
-        read_groups(nsamps, spans);
+        read_groups(nsamps, how, spans);
         return buffers;
     }
 
+    /// Packets lost in every band's files, including any outside the
+    /// common span.
     [[nodiscard]] std::uint64_t dropped_packets() const {
         std::uint64_t total = 0;
         for (const auto& band : m_bands) {
@@ -1299,34 +1688,251 @@ public:
         return total;
     }
 
+    /// Zero-filled samples summed over bands, counting only those inside
+    /// the common span.
     [[nodiscard]] std::uint64_t dropped_samples() const {
         std::uint64_t total = 0;
-        for (const auto& band : m_bands) {
-            total += band.dropped_samples();
+        for (std::size_t index = 0; index < m_bands.size(); ++index) {
+            if (!m_header.has_nsamples) {
+                total += m_bands[index].dropped_samples();
+                continue;
+            }
+            for (const auto& span : m_bands[index].gap_spans(
+                     m_offsets[index], m_header.nsamples)) {
+                total += span.count;
+            }
         }
         return total;
     }
 
+    /// Samples lost in any band, in stitched sample coordinates.
+    [[nodiscard]] std::vector<SampleSpan> gap_spans(std::uint64_t start,
+                                                    std::uint64_t count) const {
+        std::vector<SampleSpan> all;
+        if (m_header.has_nsamples) {
+            if (start >= m_header.nsamples) {
+                return all;
+            }
+            count = std::min(count, m_header.nsamples - start);
+        }
+        for (std::size_t index = 0; index < m_bands.size(); ++index) {
+            const auto offset = m_offsets[index];
+            for (const auto& span :
+                 m_bands[index].gap_spans(offset + start, count)) {
+                all.push_back(
+                    {.start = span.start - offset, .count = span.count});
+            }
+        }
+        return detail::merge_spans(std::move(all));
+    }
+
 private:
+    /// Bands are stored in recorded order: ascending for foff >= 0, else
+    /// descending. Ascending reads of a descending stitch walk them backward.
+    [[nodiscard]] std::size_t band_index(std::size_t group,
+                                         VoltageRead how) const noexcept {
+        const bool reverse = how.frequency_ascending && m_header.foff < 0.0;
+        return reverse ? (m_bands.size() - 1U - group) : group;
+    }
+
+    /// Full-length group reads with bands spread over up to m_threads
+    /// threads. Each band is read by one thread into its own buffer; the
+    /// first error is rethrown here once every thread has finished.
+    void read_groups_parallel(std::uint64_t take,
+                              VoltageRead how,
+                              std::span<std::span<std::byte>> outs) {
+        const auto workers = std::min<std::size_t>(m_threads, m_bands.size());
+        std::vector<std::exception_ptr> errors(workers);
+        const auto work = [&](std::size_t worker) {
+            try {
+                for (auto group = worker; group < m_bands.size();
+                     group += workers) {
+                    std::span<std::byte> target = outs[group];
+                    const std::span<std::span<std::byte>> single(&target, 1);
+                    if (m_bands[band_index(group, how)].read_groups(
+                            take, how, single) != take) {
+                        throw FormatError("psrio: baseband band ended early");
+                    }
+                }
+            } catch (...) {
+                errors[worker] = std::current_exception();
+            }
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(workers - 1U);
+        const auto join_all = [&threads] {
+            for (auto& thread : threads) {
+                thread.join();
+            }
+        };
+        try {
+            for (std::size_t worker = 1; worker < workers; ++worker) {
+                threads.emplace_back(work, worker);
+            }
+        } catch (...) {
+            join_all();
+            throw;
+        }
+        work(0); // catches everything itself
+        join_all();
+        for (const auto& error : errors) {
+            if (error) {
+                std::rethrow_exception(error);
+            }
+        }
+    }
+
+    void seek_bands(std::uint64_t sample) {
+        for (std::size_t index = 0; index < m_bands.size(); ++index) {
+            m_bands[index].seek(m_offsets[index] + sample);
+        }
+    }
+
+    /// Adjacent bands must meet: the channel spacing across the join equals
+    /// the spacing within a band.
+    static void check_contiguous(const std::vector<BasebandSource>& bands) {
+        for (std::size_t index = 1; index < bands.size(); ++index) {
+            const auto& prev  = bands[index - 1U].header();
+            const auto& next  = bands[index].header();
+            const auto step   = std::abs(prev.foff);
+            const auto across = prev.foff < 0.0
+                                    ? lowest_channel_frequency(prev) -
+                                          highest_channel_frequency(next)
+                                    : lowest_channel_frequency(next) -
+                                          highest_channel_frequency(prev);
+            if (std::abs(across - step) > 1e-3 * step) {
+                throw ValidationError(
+                    "psrio: stitched bands are not contiguous in frequency "
+                    "(gap or overlap between bands)");
+            }
+        }
+    }
+
+    /// Each band's first sample on a grid shared by all bands. `starts` (if
+    /// given) is that grid; otherwise `tstart` sets it, rounded to whole
+    /// samples. Either way the start times must agree with the grid to
+    /// within the precision of an MJD double.
+    static std::vector<std::int64_t>
+    start_grid(const std::vector<BasebandSource>& bands,
+               std::span<const std::int64_t> starts) {
+        // Grid positions stay within +-2^62 so offsets between bands fit.
+        constexpr double kLimit = 4611686018427387904.0;
+        const auto in_range     = [&](double value) {
+            return std::abs(value) < kLimit; // false for NaN
+        };
+        for (const auto start : starts) {
+            if (!in_range(static_cast<double>(start))) {
+                throw ValidationError(
+                    "psrio: stitched band start sample is out of range");
+            }
+        }
+        const auto& first = bands.front().header();
+        const auto tsamp  = first.tsamp;
+        std::vector<std::int64_t> grid(bands.size(), 0);
+        for (std::size_t index = 0; index < bands.size(); ++index) {
+            const auto tstart = bands[index].header().tstart;
+            if (!starts.empty() && (tstart == 0.0 || first.tstart == 0.0)) {
+                // No start time to check the grid against.
+                grid[index] = starts[index] - starts[0];
+                continue;
+            }
+            if (tsamp <= 0.0) {
+                if (tstart != first.tstart || !starts.empty()) {
+                    throw ValidationError("psrio: stitched bands need a "
+                                          "sample interval to align");
+                }
+                continue;
+            }
+            const auto samples = (tstart - first.tstart) * 86400.0 / tsamp;
+            if (!in_range(samples)) {
+                throw ValidationError("psrio: stitched band start times are "
+                                      "not finite or too far apart");
+            }
+            const auto scale =
+                std::max(std::abs(first.tstart), std::abs(tstart));
+            const auto mjd_ulp =
+                std::nextafter(scale, std::numeric_limits<double>::infinity()) -
+                scale;
+            const auto slack = 0.1 + (2.0 * mjd_ulp * 86400.0 / tsamp);
+            const auto offset =
+                starts.empty() ? static_cast<std::int64_t>(std::round(samples))
+                               : starts[index] - starts[0];
+            if (std::abs(samples - static_cast<double>(offset)) > slack) {
+                throw ValidationError(
+                    starts.empty()
+                        ? "psrio: stitched band starts are not a whole "
+                          "number of samples apart"
+                        : "psrio: stitched band start samples do not match "
+                          "their start times");
+            }
+            grid[index] = offset;
+        }
+        return grid;
+    }
+
+    /// Offsets into each band, the common length, and the joined header.
+    void init_span() {
+        const auto latest = *std::ranges::max_element(m_grid);
+        m_offsets.assign(m_bands.size(), 0U);
+        std::size_t latest_band = 0;
+        bool known_length       = true;
+        std::uint64_t common    = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t channels  = 0;
+        for (std::size_t index = 0; index < m_bands.size(); ++index) {
+            m_offsets[index] =
+                static_cast<std::uint64_t>(latest - m_grid[index]);
+            if (m_offsets[index] == 0U) {
+                latest_band = index;
+            }
+            const auto& header = m_bands[index].header();
+            channels += header.nchan;
+            if (!header.has_nsamples) {
+                known_length = false;
+                continue;
+            }
+            if (header.nsamples <= m_offsets[index]) {
+                throw ValidationError(
+                    "psrio: stitched bands do not overlap in time");
+            }
+            common = std::min(common, header.nsamples - m_offsets[index]);
+        }
+        const bool aligned = std::ranges::all_of(
+            m_offsets, [](std::uint64_t offset) { return offset == 0U; });
+        if (!known_length && !aligned) {
+            throw ValidationError("psrio: stitched bands of unknown length "
+                                  "must start together");
+        }
+        m_header              = m_bands.front().header();
+        m_header.nchan        = channels;
+        m_header.order        = BasebandOrder::kTimeMajor;
+        m_header.overlap      = 0;
+        m_header.tstart       = m_bands[latest_band].header().tstart;
+        m_header.utc_start    = m_bands[latest_band].header().utc_start;
+        m_header.has_nsamples = known_length;
+        m_header.nsamples     = known_length ? common : 0U;
+        m_header.bandwidth =
+            std::abs(m_header.foff) * static_cast<double>(channels);
+        m_header.center_frequency =
+            m_header.fch1 +
+            (m_header.foff * (static_cast<double>(channels) - 1.0) / 2.0);
+        m_stride = m_header.bytes_per_sample();
+        m_sample = 0;
+        if (known_length) {
+            seek_bands(0);
+        }
+    }
+
     static void check_compatible(const BasebandHeader& first,
                                  const BasebandHeader& other) {
         if (first.npol != other.npol || first.nbit != other.nbit ||
             first.ndim != other.ndim || first.nants != other.nants ||
-            first.samples_signed != other.samples_signed ||
-            first.nsamples != other.nsamples ||
-            first.has_nsamples != other.has_nsamples) {
+            first.samples_signed != other.samples_signed) {
             throw ValidationError(
                 "psrio: stitched bands do not share a geometry");
         }
         if (std::abs(first.tsamp - other.tsamp) > 1e-12) {
             throw ValidationError(
                 "psrio: stitched bands do not share a sample interval");
-        }
-        const auto tolerance =
-            first.tsamp > 0.0 ? (0.5 * first.tsamp / 86400.0) : 0.0;
-        if (std::abs(first.tstart - other.tstart) > tolerance) {
-            throw ValidationError(
-                "psrio: stitched bands do not share a start time");
         }
         if (std::abs(first.foff - other.foff) > 1e-6) {
             throw ValidationError(
@@ -1356,6 +1962,9 @@ private:
     std::uint64_t m_sample{0};
     std::uint64_t m_stride{0};
     std::vector<BasebandSource> m_bands;
+    std::vector<std::int64_t> m_grid;
+    std::vector<std::uint64_t> m_offsets;
+    std::size_t m_threads{1};
     mutable std::vector<std::byte> m_stitch_scratch;
     mutable std::vector<float> m_scratch_f;
     mutable std::vector<std::int8_t> m_scratch_i8;

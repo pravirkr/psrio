@@ -562,32 +562,60 @@ public:
 
     [[nodiscard]] static std::size_t num_groups() noexcept { return 1; }
 
+    /// Not available for DADA files yet.
+    static void select_channels(std::uint64_t /*begin*/,
+                                std::uint64_t /*end*/) {
+        throw ValidationError(
+            "psrio: channel selection is not supported for DADA files");
+    }
+
+    [[nodiscard]] std::vector<std::uint64_t>
+    group_nchans(VoltageRead /*how*/ = {}) const {
+        return {m_header.nchan};
+    }
+
+    [[nodiscard]] static std::uint64_t native_block_nsamps() noexcept {
+        return 0;
+    }
+
     std::uint64_t read_native(std::uint64_t count, std::span<std::byte> dest) {
         return read_block(count, dest);
     }
 
-    std::uint64_t read_groups(std::uint64_t count,
+    std::uint64_t read_groups(std::uint64_t nsamps,
+                              VoltageRead how,
                               std::span<std::span<std::byte>> dest_groups) {
         if (dest_groups.size() != 1U) {
             throw ValidationError(
                 "psrio: dest_groups size must match num_groups()");
         }
-        return read_voltages(count,
-                             VoltageRead{
-                                 .order = VoltageOrder::kFreqMajor,
-                                 .frequency_ascending = true,
-                             },
-                             dest_groups[0]);
+        const auto dest = detail::group_dest(dest_groups[0], nsamps, m_stride);
+        const auto got  = read_voltages(nsamps, how, dest);
+        detail::zero_voltage_tail(dest, m_header.nchan, nsamps, got,
+                                  static_cast<std::uint64_t>(m_header.nbit) *
+                                      4U / 8U,
+                                  how.order == VoltageOrder::kFreqMajor);
+        return got;
+    }
+
+    std::uint64_t read_groups(std::uint64_t nsamps,
+                              std::span<std::span<std::byte>> dest_groups) {
+        return read_groups(nsamps, VoltageRead{}, dest_groups);
     }
 
     [[nodiscard]] std::vector<std::vector<std::byte>>
-    read_groups(std::uint64_t count) {
+    read_groups(std::uint64_t nsamps, VoltageRead how = {}) {
         std::vector<std::vector<std::byte>> buffers(1);
-        buffers[0].resize(static_cast<std::size_t>(count * m_stride));
+        buffers[0].resize(static_cast<std::size_t>(nsamps * m_stride));
         std::array<std::span<std::byte>, 1> group_array{buffers[0]};
         const std::span<std::span<std::byte>> spans(group_array.data(), 1);
-        read_groups(count, spans);
+        read_groups(nsamps, how, spans);
         return buffers;
+    }
+
+    [[nodiscard]] static std::vector<SampleSpan>
+    gap_spans(std::uint64_t /*start*/, std::uint64_t /*count*/) {
+        return {};
     }
 
     [[nodiscard]] static std::uint64_t dropped_packets() noexcept { return 0; }

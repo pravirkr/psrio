@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <complex>
 #include <concepts>
@@ -21,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -109,6 +111,11 @@ public:
             }
             return static_cast<std::int64_t>(value);
         }
+        // Some recorders quote numbers, e.g. `DIRECTIO= '1       '`.
+        std::int64_t parsed = 0;
+        if (parse_quoted(std::get<std::string>(it->second), parsed)) {
+            return parsed;
+        }
         throw FormatError(
             fmt::format("psrio: GUPPI key {} does not hold the requested type",
                         upper(key)));
@@ -124,6 +131,10 @@ public:
         }
         if (std::holds_alternative<std::int64_t>(it->second)) {
             return static_cast<double>(std::get<std::int64_t>(it->second));
+        }
+        double parsed = 0.0;
+        if (parse_quoted(std::get<std::string>(it->second), parsed)) {
+            return parsed;
         }
         throw FormatError(
             fmt::format("psrio: GUPPI key {} does not hold the requested type",
@@ -175,7 +186,7 @@ public:
             throw FormatError(
                 "psrio: GUPPI header exceeded 2560 records without END");
         }
-        if (has_key("DIRECTIO") && get<std::int64_t>("DIRECTIO") != 0) {
+        if (int_or("DIRECTIO", std::int64_t{0}) != 0) {
             const auto remainder = pos % kDirectioAlignBytes;
             const auto padding   = remainder == 0U
                                        ? std::uint64_t{0}
@@ -191,8 +202,8 @@ public:
 
     /// Channels per antenna: `OBSNCHAN / NANTS`.
     [[nodiscard]] std::int64_t antnchan() const {
-        const auto nants    = get<std::int64_t>("NANTS", std::int64_t{1});
-        const auto obsnchan = get<std::int64_t>("OBSNCHAN");
+        const auto nants    = int_or("NANTS", std::int64_t{1});
+        const auto obsnchan = required_int("OBSNCHAN");
         if (nants == 0 || obsnchan % nants != 0) {
             throw ValidationError("psrio: NANTS must divide OBSNCHAN");
         }
@@ -203,8 +214,8 @@ public:
     [[nodiscard]] std::int64_t ntime() const {
         const auto npol     = complex_npol();
         const auto nbits    = int_or("NBITS", std::int64_t{8});
-        const auto blocsize = get<std::int64_t>("BLOCSIZE");
-        const auto obsnchan = get<std::int64_t>("OBSNCHAN");
+        const auto blocsize = required_int("BLOCSIZE");
+        const auto obsnchan = required_int("OBSNCHAN");
         if (nbits != 2 && nbits != 4 && nbits != 8 && nbits != 16) {
             throw ValidationError("psrio: GUPPI NBITS must be 2, 4, 8, or 16");
         }
@@ -221,8 +232,8 @@ public:
 
     /// Complex samples in the block (`npol * ntime * OBSNCHAN`).
     [[nodiscard]] std::int64_t blocksize() const {
-        const auto nants    = get<std::int64_t>("NANTS", std::int64_t{1});
-        const auto obsnchan = get<std::int64_t>("OBSNCHAN");
+        const auto nants    = int_or("NANTS", std::int64_t{1});
+        const auto obsnchan = required_int("OBSNCHAN");
         const auto samples  = ntime();
         const auto npol     = complex_npol();
         if (nants > 1) {
@@ -236,9 +247,8 @@ public:
 
     /// Array description such as `Array<Complex<Int8>, 3>`.
     [[nodiscard]] std::string block_type() const {
-        const auto ndims =
-            get<std::int64_t>("NANTS", std::int64_t{1}) > 1 ? 4 : 3;
-        const auto nbits = get<std::int64_t>("NBITS", std::int64_t{8});
+        const auto ndims = int_or("NANTS", std::int64_t{1}) > 1 ? 4 : 3;
+        const auto nbits = int_or("NBITS", std::int64_t{8});
         if (nbits != 8 && nbits != 16) {
             throw ValidationError("psrio: GUPPI NBITS must be 8 or 16");
         }
@@ -352,8 +362,41 @@ public:
         return out;
     }
 
+    /// Recorded bytes one `PKTIDX` step covers: `PKTSIZE`, doubled for
+    /// dual-polarisation VDIF and quartered for 2-bit 1SFA. 0 without a
+    /// positive whole `PKTSIZE`.
+    [[nodiscard]] std::uint64_t packet_bytes() const {
+        const auto size = real_or("PKTSIZE", 0.0);
+        if (!std::isfinite(size) || size <= 0.0 || size >= kMaxPacketBytes ||
+            std::trunc(size) != size) {
+            return 0;
+        }
+        auto packet       = static_cast<std::uint64_t>(size);
+        const auto format = string_or("PKTFMT", "");
+        if (equals_ignore_case(format, "VDIF") && complex_npol() == 2) {
+            packet *= 2U;
+        }
+        if (equals_ignore_case(format, "1SFA") &&
+            int_or("NBITS", std::int64_t{8}) == 2) {
+            packet /= 4U;
+        }
+        return packet;
+    }
+
 private:
     std::map<std::string, HeaderValue> m_entries;
+
+    /// Largest PKTSIZE taken as a packet width.
+    static constexpr double kMaxPacketBytes = 1.0e15;
+
+    /// Integer value of a card the header must have.
+    [[nodiscard]] std::int64_t required_int(std::string_view key) const {
+        if (!has_key(key)) {
+            throw FormatError(
+                fmt::format("psrio: GUPPI header missing {}", upper(key)));
+        }
+        return int_or(key, std::int64_t{0});
+    }
 
     static std::string upper(std::string_view key) {
         std::string out(key);
@@ -371,6 +414,17 @@ private:
         }
         const auto last = text.find_last_not_of(" \t");
         return std::string{text.substr(first, last - first + 1)};
+    }
+
+    /// A whole string (already unquoted and trimmed) read as a number.
+    template <typename T>
+    static bool parse_quoted(const std::string& text, T& out) {
+        if (text.empty()) {
+            return false;
+        }
+        const auto* end   = text.c_str() + text.size();
+        const auto result = std::from_chars(text.c_str(), end, out);
+        return result.ec == std::errc{} && result.ptr == end;
     }
 
     void add_keyword(const std::string& key, std::string value) {
@@ -422,13 +476,13 @@ private:
             static_cast<double>(int_or("STT_IMJD", std::int64_t{0}));
         const auto smjd =
             static_cast<double>(int_or("STT_SMJD", std::int64_t{0}));
-        const auto offs = real_or("STT_OFFS", 0.0);
-        double mjd      = imjd + ((smjd + offs) / 86400.0);
-        if (has_key("PKTIDX") && has_key("PKTSIZE") &&
-            real_or("TBIN", 0.0) > 0.0) {
+        const auto offs   = real_or("STT_OFFS", 0.0);
+        double mjd        = imjd + ((smjd + offs) / 86400.0);
+        const auto packet = packet_bytes();
+        if (has_key("PKTIDX") && packet > 0U && real_or("TBIN", 0.0) > 0.0) {
             const auto pktidx =
                 static_cast<double>(int_or("PKTIDX", std::int64_t{0}));
-            const auto pkt = real_or("PKTSIZE", 0.0);
+            const auto pkt = static_cast<double>(packet);
             const auto bits =
                 static_cast<double>(antnchan()) *
                 static_cast<double>(int_or("NANTS", std::int64_t{1})) *

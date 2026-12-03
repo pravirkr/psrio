@@ -2,13 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-03
 
 - **CLI**: `cutout` writes one burst-centred PSRCHIVE fold-mode archive from search-mode PSRFITS, replacing `dspsr -s -c T -T T -b -D [-K] -scloffs`. Stored data and headers match dspsr byte for byte on Parkes UWL, with and without `-K`. Reads 1, 2, 4, 8, and 16-bit data, stitches frequency sub-bands into one archive, and adds `--cont` and `--max-memory`.
 - **digifil and multi-file streams** (HPC scaling):
   - Inputs from globs, `--file-list`, or `@filelist`; `--cont` joins files in the given order and opens them lazily, as dspsr `-cont`.
   - Multi-file streams sort chronologically, open PSRFITS in O(1) per file, and prefetch several files at once; `--io-buffer-mb` sets the I/O budget.
   - `--progress`, atomic `.psrio.part` output, and `--drop-cache` (replaces `PSRIO_DROP_CACHE`).
+- **Baseband** (GUPPI RAW streaming):
+  - `GuppiReader` streams via `pread` with lazy end-header indexing (at most two open files per band, `drop_cache` on by default, cursor rollback on read error; `view_native()` returns a copy), parses quoted numeric cards (e.g. `DIRECTIO = '1'`), and derives `tstart` from the effective `PKTIDX` packet width (fixing dual-pol VDIF and 2-bit 1SFA).
+  - `FrequencyStitch` aligns bands on `PKTIDX` or `tstart`, trims them to their common span, enforces contiguous frequency joins unless `require_contiguous` is off, and supports concurrent band reads via `BasebandOpenOptions::nthreads`.
+  - `read_groups(n, VoltageRead, groups)` supports recorded order (`frequency_ascending = false`), preserves the `n`-sample channel stride with a zeroed tail on short reads, and joins `concepts::BasebandReader` alongside `group_nchans()`, `native_block_nsamps()`, `select_channels()`, and `gap_spans()`.
+  - `select_channels()` and `BasebandOpenOptions::freq_range_mhz` skip dropped channels and out-of-range bands on disk (DADA slicing not yet supported); `gap_spans()` and stitched `dropped_samples()` report lost-packet gaps clipped to the common span.
 - **Library**:
   - `SearchFile`/`SearchStream::read_products()` unpack every stored product as dspsr does.
   - `psrfits/fits_writer.hpp`, `psrfits/archive.hpp` (`write_fold_archive`), `psrfits/extract.hpp` (`fold_window`, `fold_multiband_window`), and `detail/mjd.hpp`.
