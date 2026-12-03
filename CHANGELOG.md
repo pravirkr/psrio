@@ -4,11 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-- **CLI**: `psrio cutout` cuts a burst out of 1, 2, 4, 8, or 16-bit search-mode PSRFITS into one fold-mode PSRCHIVE archive, replacing `dspsr -s -c T -T T -b -D [-K] -scloffs`. Automatically stitches multiple frequency sub-bands (e.g. Effelsberg UBB's 7 bands, including per-band `STT_OFFS` alignment, time-split sub-bands, and zero-weight gap padding for missing sub-bands) into one combined archive. Also supports `--cont` (lazy single-band multi-file streaming), `--drop-cache`, and `--max-memory` (default `8G`), preserves unset `'*'` numeric FITS placeholders, and reports usable TOA/start bounds on coverage errors. Verified byte-identical in stored science data and headers to `dspsr` on Parkes UWL (8-bit, 4-pol), Parkes CryoPAF (2-bit, 1-pol), Effelsberg EDD (8-bit, 4-pol), and 1/2/4/16-bit fixtures, with and without `-K`.
+- **CLI**: `cutout` writes one burst-centred PSRCHIVE fold-mode archive from search-mode PSRFITS, replacing `dspsr -s -c T -T T -b -D [-K] -scloffs`. Stored data and headers match dspsr byte for byte on Parkes UWL, with and without `-K`. Reads 1, 2, 4, 8, and 16-bit data, stitches frequency sub-bands into one archive, and adds `--cont` and `--max-memory`.
+- **digifil and multi-file streams** (HPC scaling):
+  - Inputs from globs, `--file-list`, or `@filelist`; `--cont` joins files in the given order and opens them lazily, as dspsr `-cont`.
+  - Multi-file streams sort chronologically, open PSRFITS in O(1) per file, and prefetch several files at once; `--io-buffer-mb` sets the I/O budget.
+  - `--progress`, atomic `.psrio.part` output, and `--drop-cache` (replaces `PSRIO_DROP_CACHE`).
 - **Library**:
-  - `SearchFile`/`SearchStream::read_products()` unpacks every stored product across 1, 2, 4, 8, and 16-bit search-mode PSRFITS (both sub-byte `TDIM` conventions and both big-endian `'I'` and little-endian `'B'` 16-bit `DATA`) as `dspsr`'s `FITSUnpacker` (`fma`, unsigned 1/4/8-bit, fixed 2-bit levels, signed 16-bit, no weights). `table()` and `path()` expose the parsed headers.
-  - `SearchFile` and `SearchStream` start background read-ahead at the seeked sample and reset on large forward jumps instead of draining from byte zero; `SearchStream::release_buffers()` frees member staging/read-ahead buffers and closes descriptors on demand.
-  - `psrfits/fits_writer.hpp` (FITS cards, binary tables, `FitsWriter`), `psrfits/archive.hpp` (`quantise_profile`, `write_fold_archive` with per-channel `weights`), `psrfits/extract.hpp` (dspsr delays, windows, usable TOA bounds, `fold_window`, and multi-band `make_multiband_plan` / `fold_multiband_window`), and `detail/mjd.hpp` (exact day/second/fraction time stamps for `STT_*` and `OFFS_SUB`).
+  - `SearchFile`/`SearchStream::read_products()` unpack every stored product as dspsr does.
+  - `psrfits/fits_writer.hpp`, `psrfits/archive.hpp` (`write_fold_archive`), `psrfits/extract.hpp` (`fold_window`, `fold_multiband_window`), and `detail/mjd.hpp`.
+  - PSRFITS read-ahead starts at the seeked sample instead of the file start.
 
 ## [0.6.0] - 2026-11-16
 

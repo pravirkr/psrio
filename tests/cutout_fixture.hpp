@@ -273,8 +273,8 @@ struct BurstFixture {
             append_be(table, tsub);
             append_be(table, (row - row0 + 0.5) * tsub);
             for (int lc = 0; lc < sub_nchan; ++lc) {
-                append_be(table,
-                          all_freqs[static_cast<std::size_t>(chan0 + lc)]);
+                append_be(table, all_freqs[static_cast<std::size_t>(chan0) +
+                                           static_cast<std::size_t>(lc)]);
             }
             for (int lc = 0; lc < sub_nchan; ++lc) {
                 append_be(table, 1.0F);

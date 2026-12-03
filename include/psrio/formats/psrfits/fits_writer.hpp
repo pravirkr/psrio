@@ -5,7 +5,6 @@
 #include "psrio/formats/psrfits/table.hpp"
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <concepts>
 #include <cstddef>

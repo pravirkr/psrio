@@ -3,7 +3,6 @@
 #include "psrio/detail/exceptions.hpp"
 #include "psrio/detail/mjd.hpp"
 #include "psrio/detail/parallel.hpp"
-#include "psrio/formats/psrfits/archive.hpp"
 #include "psrio/formats/psrfits/stream.hpp"
 #include "psrio/formats/psrfits/table.hpp"
 
@@ -18,6 +17,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace psrio::formats::psrfits {

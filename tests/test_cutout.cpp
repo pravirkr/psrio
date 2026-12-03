@@ -1,4 +1,5 @@
 #include "cutout_fixture.hpp"
+#include "psrfits_bytes.hpp"
 #include "psrio/detail/exceptions.hpp"
 #include "psrio/detail/mjd.hpp"
 #include "psrio/detail/rfile.hpp"
@@ -781,10 +782,11 @@ TEST_CASE("read_products unpacks 1, 2, 4, and 16-bit DATA as dspsr does",
                                       : std::int16_t{0};
                 append_be(be_raw, v);
                 if (s == 0) {
-                    const auto u = static_cast<std::uint16_t>(v);
-                    le_raw[static_cast<std::size_t>(c * 2)] =
+                    const auto u =
+                        static_cast<unsigned>(static_cast<std::uint16_t>(v));
+                    le_raw[static_cast<std::size_t>(c) * 2U] =
                         std::byte{static_cast<unsigned char>(u & 0xFFU)};
-                    le_raw[static_cast<std::size_t>((c * 2) + 1)] = std::byte{
+                    le_raw[(static_cast<std::size_t>(c) * 2U) + 1U] = std::byte{
                         static_cast<unsigned char>((u >> 8U) & 0xFFU)};
                 }
             }
