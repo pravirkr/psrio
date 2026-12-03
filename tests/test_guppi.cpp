@@ -228,6 +228,22 @@ TEST_CASE("Quoted numeric cards read as numbers", "[guppi]") {
     CHECK_THROWS_AS(header.real_or("SRC_NAME", 0.0), psrio::FormatError);
 }
 
+TEST_CASE("Quoted geometry cards set the block shape", "[guppi]") {
+    std::vector<std::byte> bytes;
+    append_record(bytes, "OBSNCHAN= '4       '");
+    append_record(bytes, "NANTS   = '2       '");
+    append_record(bytes, "NPOL    = 2");
+    append_record(bytes, "NBITS   = 8");
+    append_record(bytes, "BLOCSIZE= '64      '");
+    append_record(bytes, "END");
+    GuppiHeader header;
+    REQUIRE(header.parse(bytes) == bytes.size());
+    CHECK(header.antnchan() == 2);
+    CHECK(header.ntime() == 4);
+    CHECK(header.blocksize() == 32);
+    CHECK(header.block_type() == "Array<Complex<Int8>, 4>");
+}
+
 TEST_CASE("unpack_complex reads little-endian real and imaginary pairs",
           "[guppi]") {
     const std::array<std::byte, 4> packed_i8{

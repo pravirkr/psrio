@@ -326,38 +326,13 @@ public:
 
     std::uint64_t read_block(std::uint64_t count, std::span<std::byte> dest) {
         detail::require_block(count, dest, m_stride);
-        std::uint64_t done = 0;
-        while (done < count) {
-            const auto left = available();
-            if (left == 0U) {
-                break;
-            }
-            const auto& block = find_block(m_sample);
-            const auto into   = m_sample - block.first;
-            const auto room   = block.valid - into;
-            const auto take   = std::min(count - done, room);
-            const auto dest_slice =
-                dest.subspan(static_cast<std::size_t>(done * m_stride),
-                             static_cast<std::size_t>(take * m_stride));
-            if (block.is_gap) {
-                std::memset(dest_slice.data(), 0, dest_slice.size());
-            } else if (channel_major_copy() || !m_layout.channel_major) {
-                // Read just this span, packed as a block of `take` samples.
-                const auto stage = staging(take * m_stride);
-                read_span(block, into, take, stage, take, 0, false, false);
-                detail::copy_to_canonical(stage, take, 0, take, m_layout,
-                                          dest_slice);
-            } else {
-                const auto stage = staging(block.payload_bytes);
-                read_whole(block, stage);
-                detail::copy_to_canonical(stage, block.native_ntime, into, take,
-                                          m_layout, dest_slice);
-            }
-            finish(block, into + take);
-            m_sample += take;
-            done += take;
+        const auto origin = m_sample;
+        try {
+            return read_block_from(count, dest);
+        } catch (...) {
+            m_sample = origin;
+            throw;
         }
-        return done;
     }
 
     std::uint64_t read_bytes(std::uint64_t nbytes, std::span<std::byte> dest) {
@@ -373,59 +348,17 @@ public:
     }
 
     /// Read raw baseband samples in native file layout (FTPRI for GUPPI raw)
-    /// without transposing axes to canonical time-major order.
+    /// without transposing axes to canonical time-major order. Channel-major
+    /// data from several antennas has one row per antenna and channel.
     std::uint64_t read_native(std::uint64_t count, std::span<std::byte> dest) {
         detail::require_block(count, dest, m_stride);
-        const auto take_total = std::min(count, available());
-        if (take_total == 0U) {
-            return 0U;
+        const auto origin = m_sample;
+        try {
+            return read_native_from(count, dest);
+        } catch (...) {
+            m_sample = origin;
+            throw;
         }
-        const auto pol_dim_bytes =
-            m_header.nchan > 0U ? (m_stride / m_header.nchan) : m_stride;
-        std::uint64_t done = 0;
-        while (done < count) {
-            const auto left = available();
-            if (left == 0U) {
-                break;
-            }
-            const auto& block = find_block(m_sample);
-            const auto into   = m_sample - block.first;
-            const auto room   = block.valid - into;
-            const auto take   = std::min(count - done, room);
-
-            if (block.is_gap) {
-                if (!m_layout.channel_major) {
-                    const auto dest_slice =
-                        dest.subspan(static_cast<std::size_t>(done * m_stride),
-                                     static_cast<std::size_t>(take * m_stride));
-                    std::memset(dest_slice.data(), 0, dest_slice.size());
-                } else {
-                    for (std::uint64_t c = 0; c < m_header.nchan; ++c) {
-                        auto* dst_c = dest.data() +
-                                      static_cast<std::size_t>(
-                                          ((c * count) + done) * pol_dim_bytes);
-                        std::memset(
-                            dst_c, 0,
-                            static_cast<std::size_t>(take * pol_dim_bytes));
-                    }
-                }
-            } else if (!m_layout.channel_major || channel_major_copy()) {
-                read_span(block, into, take, dest, count, done, false, true);
-            } else {
-                // Channels are not whole bytes: transpose the whole block.
-                const auto stage = staging(block.payload_bytes);
-                read_whole(block, stage);
-                const auto dest_slice =
-                    dest.subspan(static_cast<std::size_t>(done * m_stride),
-                                 static_cast<std::size_t>(take * m_stride));
-                detail::copy_to_canonical(stage, block.native_ntime, into, take,
-                                          m_layout, dest_slice);
-            }
-            finish(block, into + take);
-            m_sample += take;
-            done += take;
-        }
-        return done;
     }
 
     std::uint64_t read_voltages(std::uint64_t nsamps,
@@ -468,7 +401,7 @@ public:
         if (begin >= end || end > m_header.nchan) {
             throw ValidationError("psrio: channel selection is out of range");
         }
-        if (!channel_major_copy() || m_header.nants != 1U) {
+        if (!channel_major_copy()) {
             throw ValidationError("psrio: GUPPI channel selection needs "
                                   "channel-major data from one antenna");
         }
@@ -631,15 +564,11 @@ public:
     }
 
 private:
-    /// Copies channel-major blocks into an `FTPRI` destination holding
-    /// `nsamps` samples per channel, optionally reversing the channels.
-    std::uint64_t read_channel_major(std::uint64_t nsamps,
-                                     bool reverse_channels,
-                                     std::span<std::byte> dest) {
-        const auto pol_dim_bytes =
-            static_cast<std::size_t>(m_stride / m_header.nchan);
+    /// read_block's loop; the caller restores the cursor if it throws.
+    std::uint64_t read_block_from(std::uint64_t count,
+                                  std::span<std::byte> dest) {
         std::uint64_t done = 0;
-        while (done < nsamps) {
+        while (done < count) {
             const auto left = available();
             if (left == 0U) {
                 break;
@@ -647,21 +576,23 @@ private:
             const auto& block = find_block(m_sample);
             const auto into   = m_sample - block.first;
             const auto room   = block.valid - into;
-            const auto take   = std::min(nsamps - done, room);
-
+            const auto take   = std::min(count - done, room);
+            const auto dest_slice =
+                dest.subspan(static_cast<std::size_t>(done * m_stride),
+                             static_cast<std::size_t>(take * m_stride));
             if (block.is_gap) {
-                for (std::uint64_t c = 0; c < m_header.nchan; ++c) {
-                    const auto dest_c =
-                        reverse_channels ? (m_header.nchan - 1U - c) : c;
-                    auto* dst_c = dest.data() + static_cast<std::size_t>(
-                                                    ((dest_c * nsamps) + done) *
-                                                    pol_dim_bytes);
-                    std::memset(dst_c, 0,
-                                static_cast<std::size_t>(take * pol_dim_bytes));
-                }
+                std::memset(dest_slice.data(), 0, dest_slice.size());
+            } else if (row_copy() || !m_layout.channel_major) {
+                // Read just this span, packed as a block of `take` samples.
+                const auto stage = staging(take * m_stride);
+                read_span(block, into, take, stage, take, 0, false, false);
+                detail::copy_to_canonical(stage, take, 0, take, m_layout,
+                                          dest_slice);
             } else {
-                read_span(block, into, take, dest, nsamps, done,
-                          reverse_channels, true);
+                const auto stage = staging(block.payload_bytes);
+                read_whole(block, stage);
+                detail::copy_to_canonical(stage, block.native_ntime, into, take,
+                                          m_layout, dest_slice);
             }
             finish(block, into + take);
             m_sample += take;
@@ -670,9 +601,119 @@ private:
         return done;
     }
 
+    /// read_native's loop; the caller restores the cursor if it throws.
+    std::uint64_t read_native_from(std::uint64_t count,
+                                   std::span<std::byte> dest) {
+        const auto rows      = native_rows();
+        const auto row_bytes = rows > 0U ? (m_stride / rows) : m_stride;
+        std::uint64_t done   = 0;
+        while (done < count) {
+            const auto left = available();
+            if (left == 0U) {
+                break;
+            }
+            const auto& block = find_block(m_sample);
+            const auto into   = m_sample - block.first;
+            const auto room   = block.valid - into;
+            const auto take   = std::min(count - done, room);
+
+            if (block.is_gap) {
+                if (!m_layout.channel_major) {
+                    const auto dest_slice =
+                        dest.subspan(static_cast<std::size_t>(done * m_stride),
+                                     static_cast<std::size_t>(take * m_stride));
+                    std::memset(dest_slice.data(), 0, dest_slice.size());
+                } else {
+                    for (std::uint64_t row = 0; row < rows; ++row) {
+                        auto* dst_row = dest.data() +
+                                        static_cast<std::size_t>(
+                                            ((row * count) + done) * row_bytes);
+                        std::memset(dst_row, 0,
+                                    static_cast<std::size_t>(take * row_bytes));
+                    }
+                }
+            } else if (!m_layout.channel_major || row_copy()) {
+                read_span(block, into, take, dest, count, done, false, true);
+            } else {
+                // Channels are not whole bytes: transpose the whole block.
+                const auto stage = staging(block.payload_bytes);
+                read_whole(block, stage);
+                const auto dest_slice =
+                    dest.subspan(static_cast<std::size_t>(done * m_stride),
+                                 static_cast<std::size_t>(take * m_stride));
+                detail::copy_to_canonical(stage, block.native_ntime, into, take,
+                                          m_layout, dest_slice);
+            }
+            finish(block, into + take);
+            m_sample += take;
+            done += take;
+        }
+        return done;
+    }
+
+    /// Copies channel-major blocks into an `FTPRI` destination holding
+    /// `nsamps` samples per channel, optionally reversing the channels.
+    std::uint64_t read_channel_major(std::uint64_t nsamps,
+                                     bool reverse_channels,
+                                     std::span<std::byte> dest) {
+        const auto pol_dim_bytes =
+            static_cast<std::size_t>(m_stride / m_header.nchan);
+        const auto origin  = m_sample;
+        std::uint64_t done = 0;
+        try {
+            while (done < nsamps) {
+                const auto left = available();
+                if (left == 0U) {
+                    break;
+                }
+                const auto& block = find_block(m_sample);
+                const auto into   = m_sample - block.first;
+                const auto room   = block.valid - into;
+                const auto take   = std::min(nsamps - done, room);
+
+                if (block.is_gap) {
+                    for (std::uint64_t c = 0; c < m_header.nchan; ++c) {
+                        const auto dest_c =
+                            reverse_channels ? (m_header.nchan - 1U - c) : c;
+                        auto* dst_c =
+                            dest.data() +
+                            static_cast<std::size_t>(
+                                ((dest_c * nsamps) + done) * pol_dim_bytes);
+                        std::memset(
+                            dst_c, 0,
+                            static_cast<std::size_t>(take * pol_dim_bytes));
+                    }
+                } else {
+                    read_span(block, into, take, dest, nsamps, done,
+                              reverse_channels, true);
+                }
+                finish(block, into + take);
+                m_sample += take;
+                done += take;
+            }
+        } catch (...) {
+            m_sample = origin;
+            throw;
+        }
+        return done;
+    }
+
+    /// Rows of a channel-major block: one per antenna and channel.
+    [[nodiscard]] std::uint64_t native_rows() const noexcept {
+        return m_header.nants * m_header.nchan;
+    }
+
+    /// Channel-major rows of whole bytes: a span of samples is one copy per
+    /// row.
+    [[nodiscard]] bool row_copy() const noexcept {
+        const auto rows = native_rows();
+        return m_layout.channel_major && rows != 0U && m_stride % rows == 0U;
+    }
+
+    /// Whole-byte channel-major data from one antenna, the layout group reads
+    /// and channel selection work on.
     [[nodiscard]] bool channel_major_copy() const noexcept {
-        return m_layout.channel_major && m_header.nchan != 0U &&
-               m_stride % m_header.nchan == 0U;
+        return row_copy() && m_header.nants == 1U;
     }
 
     struct StoredFile {
@@ -683,6 +724,8 @@ private:
     static constexpr std::uint64_t kHeaderProbeBytes = std::uint64_t{32} << 10U;
     /// File descriptors kept open while streaming.
     static constexpr std::size_t kOpenFiles = 2;
+    /// Bytes of a header card's keyword field.
+    static constexpr std::size_t kKeywordBytes = 8;
 
     /// Parse the block header at byte @p offset of @p file.
     static std::uint64_t read_header_at(const detail::ReadFile& file,
@@ -811,14 +854,31 @@ private:
         }
         const auto step = static_cast<std::int64_t>(
             packet_step(first, head_valid * m_disk_stride, head_valid));
-        GuppiHeader last;
+        // The last header must start where equal blocks would put it: the
+        // same first keyword, the same size and keys, and the PKTIDX that
+        // continues the first block. Anything else (a header read from the
+        // middle of another block) means the blocks differ; walk them all.
         const auto last_offset = (nblocks - 1U) * block_bytes;
-        if (read_header_at(file, last_offset, last) != consumed ||
-            block_size(last) != bloc || !same_band(first, last) ||
-            !last.has_key("PKTIDX") ||
-            last.int_or("PKTIDX", std::int64_t{0}) !=
-                head_pktidx +
-                    (static_cast<std::int64_t>(nblocks - 1U) * step)) {
+        std::array<std::byte, kKeywordBytes> head_key{};
+        std::array<std::byte, kKeywordBytes> last_key{};
+        file.read_at(0, head_key);
+        file.read_at(last_offset, last_key);
+        if (head_key != last_key) {
+            return false;
+        }
+        GuppiHeader last;
+        try {
+            if (read_header_at(file, last_offset, last) != consumed ||
+                last.size() != first.size() || block_size(last) != bloc ||
+                !same_band(first, last) || !last.has_key("PKTIDX") ||
+                last.int_or("PKTIDX", std::int64_t{0}) !=
+                    head_pktidx +
+                        (static_cast<std::int64_t>(nblocks - 1U) * step)) {
+                return false;
+            }
+        } catch (const FormatError&) {
+            return false;
+        } catch (const ValidationError&) {
             return false;
         }
         auto header = first;
@@ -867,7 +927,8 @@ private:
                                          block.header_offset, header);
         if (block.header_offset + used != block.disk_payload ||
             block_size(header) != block.native_ntime * m_disk_stride ||
-            header.int_or("PKTIDX", std::int64_t{-1}) != block.pktidx) {
+            !same_band(m_proto, header) || !header.has_key("PKTIDX") ||
+            header.int_or("PKTIDX", std::int64_t{0}) != block.pktidx) {
             throw FormatError(fmt::format(
                 "psrio: GUPPI block header at byte {} of '{}' does not match "
                 "the file's first and last headers",
@@ -892,9 +953,10 @@ private:
     }
 
     /// Samples `[into, into + take)` of a data block. Channel-major data
-    /// lands channel by channel at `((c * dest_nsamps) + dest_first)` samples
-    /// (channel order reversed if asked); time-major data lands contiguously
-    /// at sample `dest_first`. Each channel is one positioned read.
+    /// lands row by row (one row per antenna and channel) at
+    /// `((row * dest_nsamps) + dest_first)` samples (rows reversed if asked,
+    /// for one antenna only); time-major data lands contiguously at sample
+    /// `dest_first`. Each row is one positioned read.
     void read_span(const Block& block,
                    std::uint64_t into,
                    std::uint64_t take,
@@ -915,10 +977,10 @@ private:
             }
             return;
         }
-        const auto pol = m_stride / m_header.nchan;
+        const auto rows = native_rows();
+        const auto pol  = m_stride / rows;
         if (into == 0U && take == block.native_ntime && dest_first == 0U &&
-            dest_nsamps == take &&
-            (!reverse_channels || m_header.nchan == 1U)) {
+            dest_nsamps == take && (!reverse_channels || rows == 1U)) {
             // A whole block in recorded order is the selected payload as it
             // sits on disk: one read.
             const auto slice =
@@ -929,9 +991,8 @@ private:
             }
             return;
         }
-        for (std::uint64_t c = 0; c < m_header.nchan; ++c) {
-            const auto dest_c =
-                reverse_channels ? (m_header.nchan - 1U - c) : c;
+        for (std::uint64_t c = 0; c < rows; ++c) {
+            const auto dest_c = reverse_channels ? (rows - 1U - c) : c;
             const auto slice =
                 dest.subspan(static_cast<std::size_t>(
                                  ((dest_c * dest_nsamps) + dest_first) * pol),
@@ -1226,6 +1287,7 @@ inline GuppiSet GuppiSet::open(std::span<const std::filesystem::path> files,
     }
     struct Group {
         double frequency{0.0};
+        GuppiHeader header;
         std::vector<std::filesystem::path> paths;
         std::vector<std::int64_t> packet_index;
     };
@@ -1244,6 +1306,7 @@ inline GuppiSet GuppiSet::open(std::span<const std::filesystem::path> files,
         if (found == groups.end()) {
             groups.push_back(Group{
                 .frequency    = frequency,
+                .header       = header,
                 .paths        = {file},
                 .packet_index = {packet},
             });
@@ -1261,6 +1324,17 @@ inline GuppiSet GuppiSet::open(std::span<const std::filesystem::path> files,
     };
     bool counted = true;
     for (auto& group : groups) {
+        // Bands with no channel in range are skipped before their files are
+        // opened.
+        std::pair<std::uint64_t, std::uint64_t> selected{0, 0};
+        if (options.freq_range_mhz) {
+            const auto [low, high] = *options.freq_range_mhz;
+            selected =
+                channels_in_range(group.header.to_baseband_header(), low, high);
+            if (selected.first == selected.second) {
+                continue;
+            }
+        }
         std::vector<std::size_t> order(group.paths.size());
         for (std::size_t index = 0; index < order.size(); ++index) {
             order[index] = index;
@@ -1278,12 +1352,7 @@ inline GuppiSet GuppiSet::open(std::span<const std::filesystem::path> files,
             ordered.data(), ordered.size()));
         reader.set_drop_cache(options.drop_cache);
         if (options.freq_range_mhz) {
-            const auto [low, high] = *options.freq_range_mhz;
-            const auto [begin, end] =
-                channels_in_range(reader.header(), low, high);
-            if (begin == end) {
-                continue;
-            }
+            const auto [begin, end] = selected;
             if (end - begin != reader.nchan()) {
                 reader.select_channels(begin, end);
             }

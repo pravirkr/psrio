@@ -202,8 +202,8 @@ public:
 
     /// Channels per antenna: `OBSNCHAN / NANTS`.
     [[nodiscard]] std::int64_t antnchan() const {
-        const auto nants    = get<std::int64_t>("NANTS", std::int64_t{1});
-        const auto obsnchan = get<std::int64_t>("OBSNCHAN");
+        const auto nants    = int_or("NANTS", std::int64_t{1});
+        const auto obsnchan = required_int("OBSNCHAN");
         if (nants == 0 || obsnchan % nants != 0) {
             throw ValidationError("psrio: NANTS must divide OBSNCHAN");
         }
@@ -214,8 +214,8 @@ public:
     [[nodiscard]] std::int64_t ntime() const {
         const auto npol     = complex_npol();
         const auto nbits    = int_or("NBITS", std::int64_t{8});
-        const auto blocsize = get<std::int64_t>("BLOCSIZE");
-        const auto obsnchan = get<std::int64_t>("OBSNCHAN");
+        const auto blocsize = required_int("BLOCSIZE");
+        const auto obsnchan = required_int("OBSNCHAN");
         if (nbits != 2 && nbits != 4 && nbits != 8 && nbits != 16) {
             throw ValidationError("psrio: GUPPI NBITS must be 2, 4, 8, or 16");
         }
@@ -232,8 +232,8 @@ public:
 
     /// Complex samples in the block (`npol * ntime * OBSNCHAN`).
     [[nodiscard]] std::int64_t blocksize() const {
-        const auto nants    = get<std::int64_t>("NANTS", std::int64_t{1});
-        const auto obsnchan = get<std::int64_t>("OBSNCHAN");
+        const auto nants    = int_or("NANTS", std::int64_t{1});
+        const auto obsnchan = required_int("OBSNCHAN");
         const auto samples  = ntime();
         const auto npol     = complex_npol();
         if (nants > 1) {
@@ -247,9 +247,8 @@ public:
 
     /// Array description such as `Array<Complex<Int8>, 3>`.
     [[nodiscard]] std::string block_type() const {
-        const auto ndims =
-            get<std::int64_t>("NANTS", std::int64_t{1}) > 1 ? 4 : 3;
-        const auto nbits = get<std::int64_t>("NBITS", std::int64_t{8});
+        const auto ndims = int_or("NANTS", std::int64_t{1}) > 1 ? 4 : 3;
+        const auto nbits = int_or("NBITS", std::int64_t{8});
         if (nbits != 8 && nbits != 16) {
             throw ValidationError("psrio: GUPPI NBITS must be 8 or 16");
         }
@@ -365,6 +364,15 @@ public:
 
 private:
     std::map<std::string, HeaderValue> m_entries;
+
+    /// Integer value of a card the header must have.
+    [[nodiscard]] std::int64_t required_int(std::string_view key) const {
+        if (!has_key(key)) {
+            throw FormatError(
+                fmt::format("psrio: GUPPI header missing {}", upper(key)));
+        }
+        return int_or(key, std::int64_t{0});
+    }
 
     static std::string upper(std::string_view key) {
         std::string out(key);

@@ -1217,28 +1217,45 @@ public:
     /// `read_groups` with `frequency_ascending = false`). Bands left with no
     /// channels are dropped and the common time span is recomputed from the
     /// rest. Resets the cursor.
+    ///
+    /// If a band refuses its range, the bands narrowed before it stay
+    /// narrowed, every band is kept, and the stitch describes them as they
+    /// are (cursor at the start) before the error propagates.
     void select_channels(std::uint64_t begin, std::uint64_t end) {
         if (begin >= end || end > m_header.nchan) {
             throw ValidationError("psrio: channel selection is out of range");
         }
-        std::vector<BasebandSource> kept;
-        std::vector<std::int64_t> grid;
+        // Each band's range within itself; empty for bands to drop.
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        ranges.reserve(m_bands.size());
         std::uint64_t base = 0;
-        for (std::size_t index = 0; index < m_bands.size(); ++index) {
-            auto& band          = m_bands[index];
+        for (const auto& band : m_bands) {
             const auto channels = band.nchan();
             const auto first    = base;
             base += channels;
             const auto lo = std::max(begin, first);
             const auto hi = std::min(end, base);
-            if (lo >= hi) {
-                continue;
+            ranges.emplace_back(lo < hi ? lo - first : 0U,
+                                lo < hi ? hi - first : 0U);
+        }
+        try {
+            for (std::size_t index = 0; index < m_bands.size(); ++index) {
+                const auto [lo, hi] = ranges[index];
+                if (lo < hi && hi - lo != m_bands[index].nchan()) {
+                    m_bands[index].select_channels(lo, hi);
+                }
             }
-            if (hi - lo != channels) {
-                band.select_channels(lo - first, hi - first);
+        } catch (...) {
+            init_span();
+            throw;
+        }
+        std::vector<BasebandSource> kept;
+        std::vector<std::int64_t> grid;
+        for (std::size_t index = 0; index < m_bands.size(); ++index) {
+            if (ranges[index].first < ranges[index].second) {
+                kept.push_back(std::move(m_bands[index]));
+                grid.push_back(m_grid[index]);
             }
-            kept.push_back(std::move(band));
-            grid.push_back(m_grid[index]);
         }
         m_bands = std::move(kept);
         m_grid  = std::move(grid);
@@ -1595,7 +1612,8 @@ public:
         const auto take   = std::min(nsamps, available());
         const auto origin = m_sample;
         try {
-            if (take == nsamps && m_threads > 1U && m_bands.size() > 1U) {
+            if (take > 0U && take == nsamps && m_threads > 1U &&
+                m_bands.size() > 1U) {
                 read_groups_parallel(take, how, outs);
                 m_sample = origin + take;
                 return take;
@@ -1796,6 +1814,17 @@ private:
     static std::vector<std::int64_t>
     start_grid(const std::vector<BasebandSource>& bands,
                std::span<const std::int64_t> starts) {
+        // Grid positions stay within +-2^62 so offsets between bands fit.
+        constexpr double kLimit = 4611686018427387904.0;
+        const auto in_range     = [&](double value) {
+            return std::abs(value) < kLimit; // false for NaN
+        };
+        for (const auto start : starts) {
+            if (!in_range(static_cast<double>(start))) {
+                throw ValidationError(
+                    "psrio: stitched band start sample is out of range");
+            }
+        }
         const auto& first = bands.front().header();
         const auto tsamp  = first.tsamp;
         std::vector<std::int64_t> grid(bands.size(), 0);
@@ -1814,16 +1843,20 @@ private:
                 continue;
             }
             const auto samples = (tstart - first.tstart) * 86400.0 / tsamp;
+            if (!in_range(samples)) {
+                throw ValidationError("psrio: stitched band start times are "
+                                      "not finite or too far apart");
+            }
             const auto scale =
                 std::max(std::abs(first.tstart), std::abs(tstart));
             const auto mjd_ulp =
                 std::nextafter(scale, std::numeric_limits<double>::infinity()) -
                 scale;
             const auto slack = 0.1 + (2.0 * mjd_ulp * 86400.0 / tsamp);
-            const auto expected =
-                starts.empty() ? std::round(samples)
-                               : static_cast<double>(starts[index] - starts[0]);
-            if (std::abs(samples - expected) > slack) {
+            const auto offset =
+                starts.empty() ? static_cast<std::int64_t>(std::round(samples))
+                               : starts[index] - starts[0];
+            if (std::abs(samples - static_cast<double>(offset)) > slack) {
                 throw ValidationError(
                     starts.empty()
                         ? "psrio: stitched band starts are not a whole "
@@ -1831,7 +1864,7 @@ private:
                         : "psrio: stitched band start samples do not match "
                           "their start times");
             }
-            grid[index] = static_cast<std::int64_t>(expected);
+            grid[index] = offset;
         }
         return grid;
     }

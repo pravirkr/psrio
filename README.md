@@ -295,7 +295,7 @@ int main() {
 
 GUPPI RAW and DADA files model `concepts::BasebandReader`. `BasebandSource` erases either one. `read_block` copies canonical time-major voltages (`[time][antenna][channel][polarization][component]`). `read_samples` unpacks them into a caller buffer.
 
-`GuppiReader::open` takes every file in a Breakthrough Listen set. Files that share `OBSFREQ` are one band continued in time. Files with different `OBSFREQ` are stitched into one channel axis, ordered by the lowest channel frequency. Each file keeps its own channel order.
+`GuppiReader::open` takes every file in a Breakthrough Listen set. Files that share `OBSFREQ` are one band continued in time. Files with different `OBSFREQ` are stitched into one channel axis: bands run from the lowest frequency up when `CHAN_BW` is positive, and from the highest down when it is negative. Each file keeps its own channel order.
 
 Stitched bands are aligned on `PKTIDX` and trimmed to the time span they all cover, and they must meet in frequency (`BasebandOpenOptions{.require_contiguous = false}` turns that check off). `freq_range_mhz` keeps only channels centred in a range; GUPPI then never reads the other channels' bytes. Files are indexed from a few header reads, read with `pread`, and at most two per band are open at once; each block's cached pages are dropped once read (`drop_cache`). `nthreads` lets `read_groups` read bands at once.
 
