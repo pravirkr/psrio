@@ -20,7 +20,6 @@
 #include <exception>
 #include <filesystem>
 #include <fmt/format.h>
-#include <limits>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -509,7 +508,7 @@ public:
             const auto lo = std::max(start, item.first);
             const auto hi = std::min(stop, item.first + item.valid);
             if (lo < hi) {
-                out.push_back({lo, hi - lo});
+                out.push_back({.start = lo, .count = hi - lo});
             }
         }
         return out;

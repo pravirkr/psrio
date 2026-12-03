@@ -1719,7 +1719,8 @@ public:
             const auto offset = m_offsets[index];
             for (const auto& span :
                  m_bands[index].gap_spans(offset + start, count)) {
-                all.push_back({span.start - offset, span.count});
+                all.push_back(
+                    {.start = span.start - offset, .count = span.count});
             }
         }
         return detail::merge_spans(std::move(all));

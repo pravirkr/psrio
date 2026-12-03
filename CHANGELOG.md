@@ -9,17 +9,11 @@ All notable changes to this project will be documented in this file.
   - Inputs from globs, `--file-list`, or `@filelist`; `--cont` joins files in the given order and opens them lazily, as dspsr `-cont`.
   - Multi-file streams sort chronologically, open PSRFITS in O(1) per file, and prefetch several files at once; `--io-buffer-mb` sets the I/O budget.
   - `--progress`, atomic `.psrio.part` output, and `--drop-cache` (replaces `PSRIO_DROP_CACHE`).
-- **Baseband** (GUPPI RAW for coherent search):
-  - `FrequencyStitch` aligns bands on `PKTIDX` (or `tstart`) and trims them to their common span instead of refusing unequal lengths; bands must meet in frequency unless `require_contiguous` is off. `GuppiSet::open` takes `BasebandOpenOptions`.
-  - `read_groups(n, VoltageRead, groups)` keeps recorded band and channel order with `frequency_ascending = false`. Every channel spans `n` samples on a short read and the tail is zeroed; GUPPI no longer writes past a buffer sized for the samples left, and the stitch no longer packs short reads at the wrong stride.
-  - `group_nchans()`, `native_block_nsamps()`, `select_channels()`, `gap_spans()`, and the group methods join `concepts::BasebandReader`. DADA files do not support `select_channels` yet.
-  - `freq_range_mhz` keeps channels centred in a range and skips the others' bytes on disk.
-  - GUPPI files are indexed from their first and last headers when their blocks are equal (others are walked), read with `pread`, and at most two per band stay open; `drop_cache` (on by default) drops each block's cached pages after use. Opening reads a few headers per file instead of mapping every file and walking every block. `view_native` returns a copy.
-  - `nthreads` reads stitched bands concurrently in `read_groups`. On a stitch, `dropped_samples()` counts only the common span.
-  - Quoted numeric header cards (Breakthrough Listen's `DIRECTIO = '1'`) are read as numbers; these files did not open before.
-  - GUPPI data from several antennas (`NANTS > 1`): `read_native` keeps one row per antenna and channel and `read_block` transposes them correctly; group reads and channel selection refuse it instead of returning scrambled bytes.
-  - `freq_range_mhz` does not open the files of bands outside the range. A GUPPI read that fails part way (for example on a block header that does not match the index) leaves the cursor where it was.
-  - GUPPI start times use the packet width that `PKTIDX` counts, so `tstart` changes for dual-polarisation VDIF and 2-bit 1SFA files: it moved half and four times as far per `PKTIDX` step as the data does.
+- **Baseband** (GUPPI RAW streaming):
+  - `GuppiReader` streams via `pread` with lazy end-header indexing (at most two open files per band, `drop_cache` on by default, cursor rollback on read error; `view_native()` returns a copy), parses quoted numeric cards (e.g. `DIRECTIO = '1'`), and derives `tstart` from the effective `PKTIDX` packet width (fixing dual-pol VDIF and 2-bit 1SFA).
+  - `FrequencyStitch` aligns bands on `PKTIDX` or `tstart`, trims them to their common span, enforces contiguous frequency joins unless `require_contiguous` is off, and supports concurrent band reads via `BasebandOpenOptions::nthreads`.
+  - `read_groups(n, VoltageRead, groups)` supports recorded order (`frequency_ascending = false`), preserves the `n`-sample channel stride with a zeroed tail on short reads, and joins `concepts::BasebandReader` alongside `group_nchans()`, `native_block_nsamps()`, `select_channels()`, and `gap_spans()`.
+  - `select_channels()` and `BasebandOpenOptions::freq_range_mhz` skip dropped channels and out-of-range bands on disk (DADA slicing not yet supported); `gap_spans()` and stitched `dropped_samples()` report lost-packet gaps clipped to the common span.
 - **Library**:
   - `SearchFile`/`SearchStream::read_products()` unpack every stored product as dspsr does.
   - `psrfits/fits_writer.hpp`, `psrfits/archive.hpp` (`write_fold_archive`), `psrfits/extract.hpp` (`fold_window`, `fold_multiband_window`), and `detail/mjd.hpp`.
