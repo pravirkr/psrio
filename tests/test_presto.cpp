@@ -6,13 +6,16 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <ios>
 #include <span>
+#include <string>
 #include <string_view>
 #include <system_error>
+#include <unistd.h>
 #include <vector>
 
 using Catch::Matchers::ContainsSubstring;
@@ -24,7 +27,10 @@ class TempPrestoFile {
 public:
     TempPrestoFile(std::string_view inf_text,
                    std::span<const float> dat_samples) {
-        m_base = std::filesystem::temp_directory_path() / "psrio_test_presto";
+        static std::atomic<int> counter{0};
+        m_base     = std::filesystem::temp_directory_path() /
+                     ("psrio_test_presto_" + std::to_string(::getpid()) + "_" +
+                      std::to_string(counter.fetch_add(1)));
         m_dat_path = m_base.string() + ".dat";
         m_inf_path = m_base.string() + ".inf";
 
