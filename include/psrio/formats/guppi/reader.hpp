@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -19,6 +20,7 @@
 #include <filesystem>
 #include <fmt/format.h>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -200,9 +202,10 @@ public:
     }
 
     /// Open every file. One `OBSFREQ` is a time sequence. Several are stitched
-    /// across frequency.
+    /// across frequency, aligned on their packet counters.
     [[nodiscard]] static GuppiSet
-    open(std::span<const std::filesystem::path> files);
+    open(std::span<const std::filesystem::path> files,
+         const BasebandOpenOptions& options = {});
 
     GuppiReader(const GuppiReader&)                = delete;
     GuppiReader& operator=(const GuppiReader&)     = delete;
@@ -279,7 +282,8 @@ public:
         m_sample = detail::apply_skip(m_sample, delta, m_header.nsamples);
     }
 
-    /// On-disk payload of one block, including overlap samples.
+    /// On-disk payload of one block (selected channels only), including
+    /// overlap samples.
     [[nodiscard]] std::span<const std::byte>
     view_native(std::uint64_t block_index) const {
         if (block_index >= m_blocks.size()) {
@@ -460,6 +464,57 @@ public:
         return {m_header.nchan};
     }
 
+    /// Keep only channels `[begin, end)` of the current channel axis, in
+    /// recorded order. Channel-major blocks hold each channel contiguously, so
+    /// the dropped channels' bytes are never read. Resets the cursor.
+    void select_channels(std::uint64_t begin, std::uint64_t end) {
+        if (begin >= end || end > m_header.nchan) {
+            throw ValidationError("psrio: channel selection is out of range");
+        }
+        if (!channel_major_copy() || m_header.nants != 1U) {
+            throw ValidationError("psrio: GUPPI channel selection needs "
+                                  "channel-major data from one antenna");
+        }
+        const auto disk_begin = m_chan_begin + begin;
+        const auto disk_end   = m_chan_begin + end;
+        m_header.fch1 += static_cast<double>(begin) * m_header.foff;
+        m_header.nchan = end - begin;
+        m_header.bandwidth =
+            std::abs(m_header.foff) * static_cast<double>(m_header.nchan);
+        m_header.center_frequency =
+            m_header.fch1 +
+            (m_header.foff * (static_cast<double>(m_header.nchan) - 1.0) / 2.0);
+        m_chan_begin           = disk_begin;
+        m_chan_end             = disk_end;
+        const auto offset_bin  = m_layout.offset_binary;
+        m_stride               = m_header.bytes_per_sample();
+        m_layout               = layout();
+        m_layout.offset_binary = offset_bin;
+        for (auto& block : m_blocks) {
+            if (!block.is_gap) {
+                select_payload(block);
+            }
+        }
+        m_sample = 0;
+    }
+
+    /// Index of the first sample on the recorder's packet-counter grid
+    /// (`PKTIDX` times samples per packet). Empty without `PKTIDX` and
+    /// `PKTSIZE`, which also leave `tstart` unadjusted for the counter.
+    [[nodiscard]] std::optional<std::int64_t> packet_start_sample() const {
+        if (m_blocks.empty() || !m_blocks.front().has_pktidx ||
+            !m_proto.has_key("PKTSIZE")) {
+            return std::nullopt;
+        }
+        const auto& block = m_blocks.front();
+        const auto step =
+            packet_step(m_proto, block.valid * m_disk_stride, block.valid);
+        if (step == 0U || block.valid % step != 0U) {
+            return std::nullopt;
+        }
+        return block.pktidx * static_cast<std::int64_t>(block.valid / step);
+    }
+
     /// Valid (overlap-free) samples in one recorded block.
     [[nodiscard]] std::uint64_t native_block_nsamps() const noexcept {
         return m_blocks.empty() ? 0U : m_blocks.front().valid;
@@ -500,6 +555,34 @@ public:
         const std::span<std::span<std::byte>> spans(group_array.data(), 1);
         read_groups(nsamps, how, spans);
         return buffers;
+    }
+
+    /// Zero-filled samples (lost packets) in `[start, start + count)`.
+    [[nodiscard]] std::vector<SampleSpan> gap_spans(std::uint64_t start,
+                                                    std::uint64_t count) const {
+        std::vector<SampleSpan> out;
+        if (count == 0U || m_dropped_samples == 0U ||
+            start >= m_header.nsamples) {
+            return out;
+        }
+        const auto stop   = start + std::min(count, m_header.nsamples - start);
+        const auto* block = &find_block(start);
+        auto index        = static_cast<std::size_t>(block - m_blocks.data());
+        for (; index < m_blocks.size(); ++index) {
+            const auto& item = m_blocks[index];
+            if (item.first >= stop) {
+                break;
+            }
+            if (!item.is_gap) {
+                continue;
+            }
+            const auto lo = std::max(start, item.first);
+            const auto hi = std::min(stop, item.first + item.valid);
+            if (lo < hi) {
+                out.push_back({lo, hi - lo});
+            }
+        }
+        return out;
     }
 
     [[nodiscard]] std::uint64_t dropped_packets() const noexcept {
@@ -620,6 +703,7 @@ private:
 
     struct Block {
         std::uint64_t file_index{0};
+        std::uint64_t disk_payload{0};
         std::uint64_t payload{0};
         std::uint64_t payload_bytes{0};
         std::uint64_t native_ntime{0};
@@ -629,6 +713,24 @@ private:
         bool has_pktidx{false};
         bool is_gap{false};
     };
+
+    /// Bytes of one channel at one sample (all polarisations, components).
+    [[nodiscard]] std::uint64_t pol_bytes() const noexcept {
+        return m_disk_nchan == 0U ? 0U : m_disk_stride / m_disk_nchan;
+    }
+
+    /// Narrow a channel-major block's payload to the selected channels.
+    void select_payload(Block& block) const noexcept {
+        if (m_chan_begin == 0U && m_chan_end == m_disk_nchan) {
+            block.payload       = block.disk_payload;
+            block.payload_bytes = block.native_ntime * m_disk_stride;
+            return;
+        }
+        block.payload = block.disk_payload +
+                        (m_chan_begin * block.native_ntime * pol_bytes());
+        block.payload_bytes =
+            (m_chan_end - m_chan_begin) * block.native_ntime * pol_bytes();
+    }
 
     void open_one(const std::filesystem::path& path) {
         StoredFile stored;
@@ -695,24 +797,29 @@ private:
             m_layout.offset_binary =
                 header.has_key("PKTFMT") &&
                 equals_ignore_case(header.string_or("PKTFMT", ""), "VDIF");
-            m_stride = m_header.bytes_per_sample();
+            m_stride      = m_header.bytes_per_sample();
+            m_disk_stride = m_stride;
+            m_disk_nchan  = m_header.nchan;
+            m_chan_end    = m_header.nchan;
         } else if (!same_band(m_proto, header)) {
             throw ValidationError(
                 "psrio: GUPPI blocks do not share a geometry");
         }
         const auto native_u = static_cast<std::uint64_t>(native);
-        if (m_stride == 0U || bloc != native_u * m_stride) {
+        if (m_disk_stride == 0U || bloc != native_u * m_disk_stride) {
             throw ValidationError(
                 "psrio: GUPPI BLOCSIZE does not match the geometry");
         }
         Block block;
         block.file_index    = file_index;
+        block.disk_payload  = payload;
         block.payload       = payload;
         block.payload_bytes = bloc;
         block.native_ntime  = native_u;
         block.valid         = native_u - static_cast<std::uint64_t>(overlap);
-        block.first         = m_header.nsamples;
-        block.has_pktidx    = header.has_key("PKTIDX");
+        select_payload(block);
+        block.first      = m_header.nsamples;
+        block.has_pktidx = header.has_key("PKTIDX");
         if (block.has_pktidx) {
             block.pktidx = header.int_or("PKTIDX", std::int64_t{0});
         }
@@ -725,7 +832,7 @@ private:
                 throw FormatError("psrio: GUPPI PKTIDX moved backward");
             }
             const auto step = static_cast<std::int64_t>(
-                packet_step(header, block.valid * m_stride, block.valid));
+                packet_step(header, block.valid * m_disk_stride, block.valid));
             const auto expected = m_blocks.back().pktidx + step;
             if (block.pktidx > expected) {
                 const auto diff = block.pktidx - expected;
@@ -744,10 +851,10 @@ private:
                         (block.valid / static_cast<std::uint64_t>(step));
                 } else {
                     const auto width = packet_width(header);
-                    if (width > 0 && m_stride > 0) {
+                    if (width > 0 && m_disk_stride > 0) {
                         dropped_samps =
                             (static_cast<std::uint64_t>(diff) * width) /
-                            m_stride;
+                            m_disk_stride;
                     } else {
                         dropped_samps = static_cast<std::uint64_t>(diff);
                     }
@@ -901,6 +1008,10 @@ private:
     BasebandHeader m_header;
     std::uint64_t m_sample{0};
     std::uint64_t m_stride{0};
+    std::uint64_t m_disk_stride{0};
+    std::uint64_t m_disk_nchan{0};
+    std::uint64_t m_chan_begin{0};
+    std::uint64_t m_chan_end{0};
     std::vector<std::byte> m_scratch_bytes;
     std::vector<StoredFile> m_files;
     std::vector<Block> m_blocks;
@@ -914,19 +1025,21 @@ private:
 class GuppiSet : public BasebandSource {
 public:
     [[nodiscard]] static GuppiSet
-    open(std::span<const std::filesystem::path> files);
+    open(std::span<const std::filesystem::path> files,
+         const BasebandOpenOptions& options = {});
 
 private:
     explicit GuppiSet(BasebandSource source)
         : BasebandSource(std::move(source)) {}
 };
 
-inline GuppiSet
-GuppiReader::open(std::span<const std::filesystem::path> files) {
-    return GuppiSet::open(files);
+inline GuppiSet GuppiReader::open(std::span<const std::filesystem::path> files,
+                                  const BasebandOpenOptions& options) {
+    return GuppiSet::open(files, options);
 }
 
-inline GuppiSet GuppiSet::open(std::span<const std::filesystem::path> files) {
+inline GuppiSet GuppiSet::open(std::span<const std::filesystem::path> files,
+                               const BasebandOpenOptions& options) {
     if (files.empty()) {
         throw ValidationError("psrio: GUPPI file list is empty");
     }
@@ -961,6 +1074,11 @@ inline GuppiSet GuppiSet::open(std::span<const std::filesystem::path> files) {
     }
     std::vector<BasebandSource> bands;
     bands.reserve(groups.size());
+    StitchOptions stitch{
+        .require_contiguous = options.require_contiguous,
+        .start_samples      = {},
+    };
+    bool counted = true;
     for (auto& group : groups) {
         std::vector<std::size_t> order(group.paths.size());
         for (std::size_t index = 0; index < order.size(); ++index) {
@@ -975,13 +1093,36 @@ inline GuppiSet GuppiSet::open(std::span<const std::filesystem::path> files) {
         for (const auto index : order) {
             ordered.push_back(std::move(group.paths[index]));
         }
-        bands.emplace_back(GuppiReader(std::span<const std::filesystem::path>(
-            ordered.data(), ordered.size())));
+        GuppiReader reader(std::span<const std::filesystem::path>(
+            ordered.data(), ordered.size()));
+        if (options.freq_range_mhz) {
+            const auto [low, high] = *options.freq_range_mhz;
+            const auto [begin, end] =
+                channels_in_range(reader.header(), low, high);
+            if (begin == end) {
+                continue;
+            }
+            if (end - begin != reader.nchan()) {
+                reader.select_channels(begin, end);
+            }
+        }
+        const auto start = reader.packet_start_sample();
+        counted          = counted && start.has_value();
+        stitch.start_samples.push_back(start.value_or(0));
+        bands.emplace_back(std::move(reader));
+    }
+    if (bands.empty()) {
+        throw ValidationError(
+            "psrio: no GUPPI channel lies in the requested frequency range");
     }
     if (bands.size() == 1U) {
         return GuppiSet{std::move(bands.front())};
     }
-    return GuppiSet{BasebandSource{FrequencyStitch{std::move(bands)}}};
+    if (!counted) {
+        stitch.start_samples.clear();
+    }
+    return GuppiSet{
+        BasebandSource{FrequencyStitch{std::move(bands), std::move(stitch)}}};
 }
 
 static_assert(concepts::BasebandReader<GuppiReader>);

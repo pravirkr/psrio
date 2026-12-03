@@ -562,6 +562,13 @@ public:
 
     [[nodiscard]] static std::size_t num_groups() noexcept { return 1; }
 
+    /// Not available for DADA files yet.
+    static void select_channels(std::uint64_t /*begin*/,
+                                std::uint64_t /*end*/) {
+        throw ValidationError(
+            "psrio: channel selection is not supported for DADA files");
+    }
+
     [[nodiscard]] std::vector<std::uint64_t>
     group_nchans(VoltageRead /*how*/ = {}) const {
         return {m_header.nchan};
@@ -604,6 +611,11 @@ public:
         const std::span<std::span<std::byte>> spans(group_array.data(), 1);
         read_groups(nsamps, how, spans);
         return buffers;
+    }
+
+    [[nodiscard]] static std::vector<SampleSpan>
+    gap_spans(std::uint64_t /*start*/, std::uint64_t /*count*/) {
+        return {};
     }
 
     [[nodiscard]] static std::uint64_t dropped_packets() noexcept { return 0; }
