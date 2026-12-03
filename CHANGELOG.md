@@ -9,6 +9,14 @@ All notable changes to this project will be documented in this file.
   - Inputs from globs, `--file-list`, or `@filelist`; `--cont` joins files in the given order and opens them lazily, as dspsr `-cont`.
   - Multi-file streams sort chronologically, open PSRFITS in O(1) per file, and prefetch several files at once; `--io-buffer-mb` sets the I/O budget.
   - `--progress`, atomic `.psrio.part` output, and `--drop-cache` (replaces `PSRIO_DROP_CACHE`).
+- **Baseband** (GUPPI RAW for coherent search):
+  - `FrequencyStitch` aligns bands on `PKTIDX` (or `tstart`) and trims them to their common span instead of refusing unequal lengths; bands must meet in frequency unless `require_contiguous` is off. `GuppiSet::open` takes `BasebandOpenOptions`.
+  - `read_groups(n, VoltageRead, groups)` keeps recorded band and channel order with `frequency_ascending = false`. Every channel spans `n` samples on a short read and the tail is zeroed; GUPPI no longer writes past a buffer sized for the samples left, and the stitch no longer packs short reads at the wrong stride.
+  - `group_nchans()`, `native_block_nsamps()`, `select_channels()`, `gap_spans()`, and the group methods join `concepts::BasebandReader`. DADA files do not support `select_channels` yet.
+  - `freq_range_mhz` keeps channels centred in a range and skips the others' bytes on disk.
+  - GUPPI files are indexed from their first and last headers when their blocks are equal (others are walked), read with `pread`, and at most two per band stay open; `drop_cache` (on by default) drops each block's cached pages after use. Opening reads a few headers per file instead of mapping every file and walking every block. `view_native` returns a copy.
+  - `nthreads` reads stitched bands concurrently in `read_groups`. On a stitch, `dropped_samples()` counts only the common span.
+  - Quoted numeric header cards (Breakthrough Listen's `DIRECTIO = '1'`) are read as numbers; these files did not open before.
 - **Library**:
   - `SearchFile`/`SearchStream::read_products()` unpack every stored product as dspsr does.
   - `psrfits/fits_writer.hpp`, `psrfits/archive.hpp` (`write_fold_archive`), `psrfits/extract.hpp` (`fold_window`, `fold_multiband_window`), and `detail/mjd.hpp`.

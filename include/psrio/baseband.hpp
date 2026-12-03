@@ -20,12 +20,14 @@
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -1108,6 +1110,12 @@ struct BasebandOpenOptions {
     /// Bands with no such channel are not opened for reading. Empty: keep
     /// every channel.
     std::optional<std::pair<double, double>> freq_range_mhz;
+    /// Drop each block's cached file pages once it has been read, so a long
+    /// stream does not fill the page cache (which batch systems may count
+    /// against the job's memory).
+    bool drop_cache{true};
+    /// Threads that may read frequency bands at once (1: serial).
+    std::size_t nthreads{1};
 };
 
 /// Channels `[begin, end)` of `header` whose centre frequency lies in
@@ -1135,6 +1143,8 @@ struct StitchOptions {
     /// packet counters), in the order the bands are given. Empty: derived
     /// from each band's `tstart`.
     std::vector<std::int64_t> start_samples;
+    /// Threads `read_groups` may use to read bands at once (1: serial).
+    std::size_t nthreads{1};
 };
 
 /// Several baseband bands read as one stream with a single channel axis.
@@ -1197,8 +1207,9 @@ public:
         if (options.require_contiguous) {
             check_contiguous(sorted);
         }
-        m_grid  = start_grid(sorted, starts);
-        m_bands = std::move(sorted);
+        m_grid    = start_grid(sorted, starts);
+        m_bands   = std::move(sorted);
+        m_threads = std::max<std::size_t>(options.nthreads, 1U);
         init_span();
     }
 
@@ -1584,6 +1595,11 @@ public:
         const auto take   = std::min(nsamps, available());
         const auto origin = m_sample;
         try {
+            if (take == nsamps && m_threads > 1U && m_bands.size() > 1U) {
+                read_groups_parallel(take, how, outs);
+                m_sample = origin + take;
+                return take;
+            }
             for (std::size_t group = 0; group < m_bands.size(); ++group) {
                 auto& band          = m_bands[band_index(group, how)];
                 const auto channels = band.nchan();
@@ -1644,6 +1660,8 @@ public:
         return buffers;
     }
 
+    /// Packets lost in every band's files, including any outside the
+    /// common span.
     [[nodiscard]] std::uint64_t dropped_packets() const {
         std::uint64_t total = 0;
         for (const auto& band : m_bands) {
@@ -1652,10 +1670,19 @@ public:
         return total;
     }
 
+    /// Zero-filled samples summed over bands, counting only those inside
+    /// the common span.
     [[nodiscard]] std::uint64_t dropped_samples() const {
         std::uint64_t total = 0;
-        for (const auto& band : m_bands) {
-            total += band.dropped_samples();
+        for (std::size_t index = 0; index < m_bands.size(); ++index) {
+            if (!m_header.has_nsamples) {
+                total += m_bands[index].dropped_samples();
+                continue;
+            }
+            for (const auto& span : m_bands[index].gap_spans(
+                     m_offsets[index], m_header.nsamples)) {
+                total += span.count;
+            }
         }
         return total;
     }
@@ -1687,6 +1714,53 @@ private:
                                          VoltageRead how) const noexcept {
         const bool reverse = how.frequency_ascending && m_header.foff < 0.0;
         return reverse ? (m_bands.size() - 1U - group) : group;
+    }
+
+    /// Full-length group reads with bands spread over up to m_threads
+    /// threads. Each band is read by one thread into its own buffer; the
+    /// first error is rethrown here once every thread has finished.
+    void read_groups_parallel(std::uint64_t take,
+                              VoltageRead how,
+                              std::span<std::span<std::byte>> outs) {
+        const auto workers = std::min<std::size_t>(m_threads, m_bands.size());
+        std::vector<std::exception_ptr> errors(workers);
+        const auto work = [&](std::size_t worker) {
+            try {
+                for (auto group = worker; group < m_bands.size();
+                     group += workers) {
+                    std::span<std::byte> target = outs[group];
+                    const std::span<std::span<std::byte>> single(&target, 1);
+                    if (m_bands[band_index(group, how)].read_groups(
+                            take, how, single) != take) {
+                        throw FormatError("psrio: baseband band ended early");
+                    }
+                }
+            } catch (...) {
+                errors[worker] = std::current_exception();
+            }
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(workers - 1U);
+        const auto join_all = [&threads] {
+            for (auto& thread : threads) {
+                thread.join();
+            }
+        };
+        try {
+            for (std::size_t worker = 1; worker < workers; ++worker) {
+                threads.emplace_back(work, worker);
+            }
+        } catch (...) {
+            join_all();
+            throw;
+        }
+        work(0); // catches everything itself
+        join_all();
+        for (const auto& error : errors) {
+            if (error) {
+                std::rethrow_exception(error);
+            }
+        }
     }
 
     void seek_bands(std::uint64_t sample) {
@@ -1856,6 +1930,7 @@ private:
     std::vector<BasebandSource> m_bands;
     std::vector<std::int64_t> m_grid;
     std::vector<std::uint64_t> m_offsets;
+    std::size_t m_threads{1};
     mutable std::vector<std::byte> m_stitch_scratch;
     mutable std::vector<float> m_scratch_f;
     mutable std::vector<std::int8_t> m_scratch_i8;

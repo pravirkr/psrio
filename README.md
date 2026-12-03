@@ -297,6 +297,10 @@ GUPPI RAW and DADA files model `concepts::BasebandReader`. `BasebandSource` eras
 
 `GuppiReader::open` takes every file in a Breakthrough Listen set. Files that share `OBSFREQ` are one band continued in time. Files with different `OBSFREQ` are stitched into one channel axis, ordered by the lowest channel frequency. Each file keeps its own channel order.
 
+Stitched bands are aligned on `PKTIDX` and trimmed to the time span they all cover, and they must meet in frequency (`BasebandOpenOptions{.require_contiguous = false}` turns that check off). `freq_range_mhz` keeps only channels centred in a range; GUPPI then never reads the other channels' bytes. Files are indexed from a few header reads, read with `pread`, and at most two per band are open at once; each block's cached pages are dropped once read (`drop_cache`). `nthreads` lets `read_groups` read bands at once.
+
+For coherent search, `read_groups(n, {.frequency_ascending = false}, groups)` fills one `FTPRI` buffer per band in recorded order with no reordering; `group_nchans()` gives their sizes and `native_block_nsamps()` the recorded block length. Each channel spans `n` samples even on a short read at the end, whose tail is zero. `gap_spans(start, count)` lists samples zero-filled for lost packets.
+
 ```cpp
 #include <psrio/psrio.hpp>
 

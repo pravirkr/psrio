@@ -18,6 +18,7 @@
 #include <fstream>
 #include <ios>
 #include <iosfwd>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -131,8 +132,12 @@ std::vector<std::byte> make_dada(const std::array<std::string_view, N>& lines,
 
 // Fixtures whose bands are not adjacent in frequency, for tests about
 // ordering and layout rather than contiguity.
-const psrio::BasebandOpenOptions kGapped{.require_contiguous = false,
-                                         .freq_range_mhz     = std::nullopt};
+psrio::BasebandOpenOptions gapped_options() {
+    psrio::BasebandOpenOptions options;
+    options.require_contiguous = false;
+    return options;
+}
+const psrio::BasebandOpenOptions kGapped = gapped_options();
 
 psrio::BasebandHeader complex_header(std::uint64_t nchan, int nbit) {
     psrio::BasebandHeader header;
@@ -211,8 +216,7 @@ TEST_CASE("GuppiReader transposes channel-major blocks", "[baseband][guppi]") {
     const TempFile file(guppi_block(cards, payload));
     GuppiReader reader(file.path());
     CHECK(reader.nsamples() == 2U);
-    CHECK(std::vector<std::byte>(reader.view_native(0).begin(),
-                                 reader.view_native(0).end()) == payload);
+    CHECK(reader.view_native(0) == payload);
     CHECK(reader.header().order == psrio::BasebandOrder::kChannelMajor);
     std::vector<std::byte> block(8);
     REQUIRE(reader.read_block(2, block) == 2U);
@@ -1663,10 +1667,144 @@ TEST_CASE("gap_spans reports zero-filled packet gaps",
         REQUIRE(stitched.nsamples() == 8U);
         CHECK(stitched.gap_spans(0, 100).empty());
         CHECK(stitched.gap_spans(20, 4).empty());
+        CHECK(stitched.dropped_samples() == 0U);
+        CHECK(stitched.dropped_packets() == 2U);
     }
 
     SECTION("readers without packets report none") {
         const MemoryBaseband memory(complex_header(1, 8), counting_bytes(8, 1));
         CHECK(memory.gap_spans(0, 4).empty());
     }
+}
+
+namespace {
+
+#if defined(__linux__)
+std::size_t open_descriptors() {
+    std::size_t count = 0;
+    for ([[maybe_unused]] const auto& entry :
+         std::filesystem::directory_iterator("/proc/self/fd")) {
+        ++count;
+    }
+    return count;
+}
+#endif
+
+} // namespace
+
+TEST_CASE("GuppiReader streams many files with few open descriptors",
+          "[baseband][guppi][files]") {
+    // 64 files of two blocks each: PKTIDX runs 0, 2, ..., 254.
+    std::vector<std::unique_ptr<TempFile>> files;
+    std::vector<std::filesystem::path> paths;
+    for (std::int64_t file = 0; file < 64; ++file) {
+        const std::array<std::int64_t, 2> packets = {4 * file, (4 * file) + 2};
+        files.push_back(std::make_unique<TempFile>(band_with_packets(
+            "OBSFREQ = 1000.0", packets, static_cast<int>(file % 7))));
+        paths.push_back(files.back()->path());
+    }
+#if defined(__linux__)
+    const auto before = open_descriptors();
+#endif
+    GuppiReader reader(paths);
+    CHECK(reader.open_files() == 0U);
+    CHECK(reader.nsamples() == std::uint64_t{512});
+#if defined(__linux__)
+    CHECK(open_descriptors() == before);
+#endif
+    std::vector<std::byte> block(12);
+    std::size_t most_open = 0;
+    while (reader.read_native(3, block) > 0U) {
+        most_open = std::max(most_open, reader.open_files());
+#if defined(__linux__)
+        CHECK(open_descriptors() <= before + 2U);
+#endif
+    }
+    CHECK(most_open == 2U);
+    CHECK(reader.tell() == std::uint64_t{512});
+}
+
+TEST_CASE("GuppiReader checks headers it indexed from a file's ends",
+          "[baseband][guppi][files]") {
+    // Equal blocks whose first and last headers agree, but the middle
+    // block's PKTIDX is wrong: opening succeeds; reading that block fails.
+    const std::array<std::int64_t, 3> packets = {0, 3, 4};
+    const TempFile file(band_with_packets("OBSFREQ = 1000.0", packets, 1));
+    GuppiReader reader(file.path());
+    CHECK(reader.nsamples() == 12U);
+    std::vector<std::byte> first(16);
+    REQUIRE(reader.read_native(4, first) == 4U);
+    CHECK(first == counting_bytes(16, 1));
+    std::vector<std::byte> middle(16);
+    CHECK_THROWS_AS(reader.read_native(4, middle), psrio::FormatError);
+}
+
+TEST_CASE("GuppiReader walks every header when blocks differ in size",
+          "[baseband][guppi][files]") {
+    // The first header is one card longer, so the file is not a whole
+    // number of equal blocks and every header is read at open.
+    const std::array<std::int64_t, 2> rest = {2, 4};
+    std::vector<std::byte> bytes;
+    {
+        const std::array<std::string_view, 13> cards = {
+            "OBSNCHAN= 1",
+            "NPOL    = 2",
+            "NBITS   = 8",
+            "BLOCSIZE= 16",
+            "PKTSIZE = 8",
+            "OBSFREQ = 1000.0",
+            "CHAN_BW = 1.0",
+            "TBIN    = 1.0e-6",
+            "STT_IMJD= 60534",
+            "STT_SMJD= 37311",
+            "STT_OFFS= 0.0",
+            "PKTIDX  = 0",
+            "COMMENT = longer first header",
+        };
+        bytes = guppi_block(cards, counting_bytes(16, 201));
+    }
+    const auto tail = band_with_packets("OBSFREQ = 1000.0", rest, 1);
+    bytes.insert(bytes.end(), tail.begin(), tail.end());
+    const TempFile file(bytes);
+    GuppiReader reader(file.path());
+    CHECK(reader.nsamples() == 12U);
+    CHECK(reader.dropped_samples() == 0U);
+    std::vector<std::byte> all(48);
+    REQUIRE(reader.read_native(12, all) == 12U);
+    for (std::size_t index = 0; index < 4; ++index) {
+        CHECK(all[index * 4] == static_cast<std::byte>(201 + (index * 4)));
+        CHECK(all[16 + (index * 4)] == static_cast<std::byte>(1 + (index * 4)));
+    }
+}
+
+// Hidden ("[.]"): tests ask for one thread; run by hand with
+// `psrio_tests "[threads]"`.
+TEST_CASE("FrequencyStitch reads bands on several threads",
+          "[.][baseband][stitch][threads]") {
+    const std::array<std::int64_t, 3> packets = {0, 2, 4};
+    const TempFile a(band_with_packets("OBSFREQ = 1000.0", packets, 1));
+    const TempFile b(band_with_packets("OBSFREQ = 1001.0", packets, 101));
+    const TempFile c(band_with_packets("OBSFREQ = 1002.0", packets, 201));
+    const std::array<std::filesystem::path, 3> paths = {a.path(), b.path(),
+                                                        c.path()};
+    auto serial                                      = GuppiReader::open(paths);
+    psrio::BasebandOpenOptions options;
+    options.nthreads = 2;
+    auto threaded    = GuppiReader::open(paths, options);
+    for (int pass = 0; pass < 3; ++pass) {
+        CHECK(threaded.read_groups(4) == serial.read_groups(4));
+    }
+    CHECK(threaded.tell() == 12U);
+    // A band whose middle header is wrong fails on one thread; every band
+    // goes back to where the read started.
+    const std::array<std::int64_t, 3> bad_packets = {0, 3, 4};
+    const TempFile d(band_with_packets("OBSFREQ = 1001.0", bad_packets, 101));
+    const std::array<std::filesystem::path, 3> broken_paths = {
+        a.path(), d.path(), c.path()};
+    auto broken = GuppiReader::open(broken_paths, options);
+    CHECK(broken.read_groups(4).size() == 3U);
+    CHECK_THROWS_AS(broken.read_groups(4), psrio::FormatError);
+    CHECK(broken.tell() == 4U);
+    broken.seek(0);
+    CHECK(broken.read_groups(4) == GuppiReader::open(paths).read_groups(4));
 }

@@ -5,6 +5,7 @@
 #include "psrio/detail/baseband_layout.hpp"
 #include "psrio/detail/exceptions.hpp"
 #include "psrio/detail/mmap.hpp"
+#include "psrio/detail/rfile.hpp"
 #include "psrio/detail/skip.hpp"
 #include "psrio/formats/guppi/header.hpp"
 
@@ -201,6 +202,15 @@ public:
         }
     }
 
+    /// The first block header of a file, read without mapping the file.
+    [[nodiscard]] static GuppiHeader
+    first_header(const std::filesystem::path& path) {
+        const detail::ReadFile file(path, detail::Access::kNormal);
+        GuppiHeader header;
+        (void)read_header_at(file, 0, header);
+        return header;
+    }
+
     /// Open every file. One `OBSFREQ` is a time sequence. Several are stitched
     /// across frequency, aligned on their packet counters.
     [[nodiscard]] static GuppiSet
@@ -283,16 +293,35 @@ public:
     }
 
     /// On-disk payload of one block (selected channels only), including
-    /// overlap samples.
-    [[nodiscard]] std::span<const std::byte>
-    view_native(std::uint64_t block_index) const {
+    /// overlap samples. Empty for a zero-filled packet gap.
+    [[nodiscard]] std::vector<std::byte>
+    view_native(std::uint64_t block_index) {
         if (block_index >= m_blocks.size()) {
             throw ValidationError("psrio: GUPPI block index is out of range");
         }
         const auto& block = m_blocks[block_index];
-        const auto bytes  = m_files[block.file_index].mapped.bytes();
-        return bytes.subspan(static_cast<std::size_t>(block.payload),
-                             static_cast<std::size_t>(block.payload_bytes));
+        std::vector<std::byte> out;
+        if (block.is_gap) {
+            return out;
+        }
+        verify(block);
+        out.resize(static_cast<std::size_t>(block.payload_bytes));
+        file_for(block.file_index).read_at(block.payload, out);
+        return out;
+    }
+
+    /// Ask the kernel to drop each block's cached pages once it has been
+    /// read (on by default). Turn off to re-read the same data cheaply.
+    void set_drop_cache(bool enable) {
+        m_drop_cache = enable;
+        for (auto& stored : m_files) {
+            stored.file.set_drop_cache(enable);
+        }
+    }
+
+    /// Open file descriptors this reader holds (at most two).
+    [[nodiscard]] std::size_t open_files() const noexcept {
+        return m_open.size();
     }
 
     std::uint64_t read_block(std::uint64_t count, std::span<std::byte> dest) {
@@ -312,14 +341,19 @@ public:
                              static_cast<std::size_t>(take * m_stride));
             if (block.is_gap) {
                 std::memset(dest_slice.data(), 0, dest_slice.size());
+            } else if (channel_major_copy() || !m_layout.channel_major) {
+                // Read just this span, packed as a block of `take` samples.
+                const auto stage = staging(take * m_stride);
+                read_span(block, into, take, stage, take, 0, false, false);
+                detail::copy_to_canonical(stage, take, 0, take, m_layout,
+                                          dest_slice);
             } else {
-                const auto native =
-                    m_files[block.file_index].mapped.bytes().subspan(
-                        static_cast<std::size_t>(block.payload),
-                        static_cast<std::size_t>(block.payload_bytes));
-                detail::copy_to_canonical(native, block.native_ntime, into,
-                                          take, m_layout, dest_slice);
+                const auto stage = staging(block.payload_bytes);
+                read_whole(block, stage);
+                detail::copy_to_canonical(stage, block.native_ntime, into, take,
+                                          m_layout, dest_slice);
             }
+            finish(block, into + take);
             m_sample += take;
             done += take;
         }
@@ -375,56 +409,19 @@ public:
                             static_cast<std::size_t>(take * pol_dim_bytes));
                     }
                 }
+            } else if (!m_layout.channel_major || channel_major_copy()) {
+                read_span(block, into, take, dest, count, done, false, true);
             } else {
-                const auto native =
-                    m_files[block.file_index].mapped.bytes().subspan(
-                        static_cast<std::size_t>(block.payload),
-                        static_cast<std::size_t>(block.payload_bytes));
-                if (!m_layout.channel_major) {
-                    const auto dest_slice =
-                        dest.subspan(static_cast<std::size_t>(done * m_stride),
-                                     static_cast<std::size_t>(take * m_stride));
-                    std::memcpy(dest_slice.data(),
-                                native.data() +
-                                    static_cast<std::size_t>(into * m_stride),
-                                static_cast<std::size_t>(take * m_stride));
-                    if (m_layout.offset_binary) {
-                        detail::apply_offset_binary(dest_slice);
-                    }
-                } else {
-                    if (m_header.nchan > 0U &&
-                        m_stride % m_header.nchan == 0U) {
-                        for (std::uint64_t c = 0; c < m_header.nchan; ++c) {
-                            const auto* src_c =
-                                native.data() +
-                                static_cast<std::size_t>(
-                                    ((c * block.native_ntime) + into) *
-                                    pol_dim_bytes);
-                            auto* dst_c =
-                                dest.data() +
-                                static_cast<std::size_t>(((c * count) + done) *
-                                                         pol_dim_bytes);
-                            std::memcpy(
-                                dst_c, src_c,
-                                static_cast<std::size_t>(take * pol_dim_bytes));
-                            if (m_layout.offset_binary) {
-                                detail::apply_offset_binary(
-                                    std::span<std::byte>(
-                                        dst_c, static_cast<std::size_t>(
-                                                   take * pol_dim_bytes)));
-                            }
-                        }
-                    } else {
-                        // Channel stride doesn't align to byte; fallback
-                        const auto dest_slice = dest.subspan(
-                            static_cast<std::size_t>(done * m_stride),
-                            static_cast<std::size_t>(take * m_stride));
-                        detail::copy_to_canonical(native, block.native_ntime,
-                                                  into, take, m_layout,
-                                                  dest_slice);
-                    }
-                }
+                // Channels are not whole bytes: transpose the whole block.
+                const auto stage = staging(block.payload_bytes);
+                read_whole(block, stage);
+                const auto dest_slice =
+                    dest.subspan(static_cast<std::size_t>(done * m_stride),
+                                 static_cast<std::size_t>(take * m_stride));
+                detail::copy_to_canonical(stage, block.native_ntime, into, take,
+                                          m_layout, dest_slice);
             }
+            finish(block, into + take);
             m_sample += take;
             done += take;
         }
@@ -663,29 +660,10 @@ private:
                                 static_cast<std::size_t>(take * pol_dim_bytes));
                 }
             } else {
-                const auto native =
-                    m_files[block.file_index].mapped.bytes().subspan(
-                        static_cast<std::size_t>(block.payload),
-                        static_cast<std::size_t>(block.payload_bytes));
-                for (std::uint64_t c = 0; c < m_header.nchan; ++c) {
-                    const auto dest_c =
-                        reverse_channels ? (m_header.nchan - 1U - c) : c;
-                    const auto* src_c =
-                        native.data() +
-                        static_cast<std::size_t>(
-                            ((c * block.native_ntime) + into) * pol_dim_bytes);
-                    auto* dst_c = dest.data() + static_cast<std::size_t>(
-                                                    ((dest_c * nsamps) + done) *
-                                                    pol_dim_bytes);
-                    std::memcpy(dst_c, src_c,
-                                static_cast<std::size_t>(take * pol_dim_bytes));
-                    if (m_layout.offset_binary) {
-                        detail::apply_offset_binary(std::span<std::byte>(
-                            dst_c,
-                            static_cast<std::size_t>(take * pol_dim_bytes)));
-                    }
-                }
+                read_span(block, into, take, dest, nsamps, done,
+                          reverse_channels, true);
             }
+            finish(block, into + take);
             m_sample += take;
             done += take;
         }
@@ -698,8 +676,39 @@ private:
     }
 
     struct StoredFile {
-        detail::MappedFile mapped;
+        detail::ReadFile file;
     };
+
+    /// Header bytes read in one request; longer headers are read again.
+    static constexpr std::uint64_t kHeaderProbeBytes = std::uint64_t{32} << 10U;
+    /// File descriptors kept open while streaming.
+    static constexpr std::size_t kOpenFiles = 2;
+
+    /// Parse the block header at byte @p offset of @p file.
+    static std::uint64_t read_header_at(const detail::ReadFile& file,
+                                        std::uint64_t offset,
+                                        GuppiHeader& header) {
+        if (offset >= file.size() || file.size() - offset < kRecordBytes) {
+            throw FormatError("psrio: GUPPI trailing bytes are not a header");
+        }
+        const auto left    = file.size() - offset;
+        const auto largest = std::min<std::uint64_t>(
+            left, (kMaxHeaderRecords * kRecordBytes) + kDirectioAlignBytes);
+        auto want = std::min(left, kHeaderProbeBytes);
+        std::vector<std::byte> buffer;
+        while (true) {
+            buffer.resize(static_cast<std::size_t>(want));
+            file.read_at(offset, buffer);
+            try {
+                return header.parse(buffer);
+            } catch (const FormatError&) {
+                if (want >= largest) {
+                    throw;
+                }
+                want = largest;
+            }
+        }
+    }
 
     struct Block {
         std::uint64_t file_index{0};
@@ -710,8 +719,11 @@ private:
         std::uint64_t valid{0};
         std::uint64_t first{0};
         std::int64_t pktidx{0};
+        std::uint64_t header_offset{0};
         bool has_pktidx{false};
         bool is_gap{false};
+        /// False until the header on disk has been checked against the index.
+        mutable bool verified{true};
     };
 
     /// Bytes of one channel at one sample (all polarisations, components).
@@ -734,46 +746,212 @@ private:
 
     void open_one(const std::filesystem::path& path) {
         StoredFile stored;
-        try {
-            stored.mapped = detail::MappedFile(path);
-            stored.mapped.advise_sequential();
-        } catch (const std::exception& ex) {
-            throw IoError(ex.what());
-        }
+        stored.file = detail::ReadFile(path);
+        stored.file.set_drop_cache(m_drop_cache);
         m_files.push_back(std::move(stored));
         if (m_header.filename.empty()) {
             m_header.filename = path.string();
         }
-        index_file(m_files.size() - 1U);
+        const auto index = m_files.size() - 1U;
+        index_file(index);
+        m_files[index].file.close_fd();
     }
 
+    /// Index every block of a file. A file of equal blocks whose last header
+    /// continues the first one's PKTIDX run is indexed from those two
+    /// headers; the blocks between are checked when first read. Any other
+    /// file has every header read.
     void index_file(std::uint64_t file_index) {
-        const auto bytes  = m_files[file_index].mapped.bytes();
-        std::uint64_t pos = 0;
-        while (pos < bytes.size()) {
-            if (bytes.size() - pos < kRecordBytes) {
-                throw FormatError(
-                    "psrio: GUPPI trailing bytes are not a header");
-            }
+        const auto& file = m_files[file_index].file;
+        const auto size  = file.size();
+        GuppiHeader first;
+        const auto consumed = read_header_at(file, 0, first);
+        const auto bloc     = block_size(first);
+        if (bloc > size - consumed) {
+            throw FormatError(
+                "psrio: GUPPI payload extends past the end of the file");
+        }
+        adopt(first, file_index, consumed, bloc);
+        if (index_uniform(file_index, first, consumed, bloc)) {
+            return;
+        }
+        // Walk the headers after the first block.
+        std::uint64_t pos = consumed + bloc;
+        while (pos < size) {
             GuppiHeader header;
-            const auto consumed =
-                header.parse(bytes.subspan(static_cast<std::size_t>(pos)));
-            if (!header.has_key("BLOCSIZE")) {
-                throw FormatError("psrio: GUPPI block is missing BLOCSIZE");
-            }
-            const auto bloc = header.int_or("BLOCSIZE", std::int64_t{-1});
-            if (bloc < 0) {
-                throw ValidationError("psrio: GUPPI BLOCSIZE must be >= 0");
-            }
-            const auto payload = pos + consumed;
-            if (static_cast<std::uint64_t>(bloc) > bytes.size() - payload) {
+            const auto used    = read_header_at(file, pos, header);
+            const auto bytes   = block_size(header);
+            const auto payload = pos + used;
+            if (bytes > size - payload) {
                 throw FormatError(
                     "psrio: GUPPI payload extends past the end of the file");
             }
-            adopt(header, file_index, payload,
-                  static_cast<std::uint64_t>(bloc));
-            pos = payload + static_cast<std::uint64_t>(bloc);
+            adopt(header, file_index, payload, bytes);
+            m_blocks.back().header_offset = pos;
+            pos                           = payload + bytes;
         }
+    }
+
+    /// Index a file of equal blocks from its first and last headers.
+    bool index_uniform(std::uint64_t file_index,
+                       const GuppiHeader& first,
+                       std::uint64_t consumed,
+                       std::uint64_t bloc) {
+        const auto& file       = m_files[file_index].file;
+        const auto block_bytes = consumed + bloc;
+        const auto head_pktidx = m_blocks.back().pktidx;
+        const auto head_valid  = m_blocks.back().valid;
+        if (!m_blocks.back().has_pktidx || block_bytes == 0U ||
+            file.size() % block_bytes != 0U) {
+            return false;
+        }
+        const auto nblocks = file.size() / block_bytes;
+        if (nblocks < 2U) {
+            return nblocks == 1U;
+        }
+        const auto step = static_cast<std::int64_t>(
+            packet_step(first, head_valid * m_disk_stride, head_valid));
+        GuppiHeader last;
+        const auto last_offset = (nblocks - 1U) * block_bytes;
+        if (read_header_at(file, last_offset, last) != consumed ||
+            block_size(last) != bloc || !same_band(first, last) ||
+            !last.has_key("PKTIDX") ||
+            last.int_or("PKTIDX", std::int64_t{0}) !=
+                head_pktidx +
+                    (static_cast<std::int64_t>(nblocks - 1U) * step)) {
+            return false;
+        }
+        auto header = first;
+        for (std::uint64_t block = 1; block < nblocks; ++block) {
+            header.set("PKTIDX",
+                       head_pktidx + (static_cast<std::int64_t>(block) * step));
+            adopt(header, file_index, (block * block_bytes) + consumed, bloc);
+            m_blocks.back().header_offset = block * block_bytes;
+            m_blocks.back().verified      = block == nblocks - 1U;
+        }
+        return true;
+    }
+
+    [[nodiscard]] static std::uint64_t block_size(const GuppiHeader& header) {
+        if (!header.has_key("BLOCSIZE")) {
+            throw FormatError("psrio: GUPPI block is missing BLOCSIZE");
+        }
+        const auto bloc = header.int_or("BLOCSIZE", std::int64_t{-1});
+        if (bloc < 0) {
+            throw ValidationError("psrio: GUPPI BLOCSIZE must be >= 0");
+        }
+        return static_cast<std::uint64_t>(bloc);
+    }
+
+    /// The open file behind @p file_index, keeping at most kOpenFiles open.
+    detail::ReadFile& file_for(std::uint64_t file_index) {
+        auto& file = m_files[file_index].file;
+        if (!file.is_open()) {
+            file.ensure_open();
+            m_open.push_back(file_index);
+            while (m_open.size() > kOpenFiles) {
+                m_files[m_open.front()].file.close_fd();
+                m_open.erase(m_open.begin());
+            }
+        }
+        return file;
+    }
+
+    /// Check a block indexed without reading its header.
+    void verify(const Block& block) {
+        if (block.verified) {
+            return;
+        }
+        GuppiHeader header;
+        const auto used = read_header_at(file_for(block.file_index),
+                                         block.header_offset, header);
+        if (block.header_offset + used != block.disk_payload ||
+            block_size(header) != block.native_ntime * m_disk_stride ||
+            header.int_or("PKTIDX", std::int64_t{-1}) != block.pktidx) {
+            throw FormatError(fmt::format(
+                "psrio: GUPPI block header at byte {} of '{}' does not match "
+                "the file's first and last headers",
+                block.header_offset,
+                m_files[block.file_index].file.path().string()));
+        }
+        block.verified = true;
+    }
+
+    /// A reusable buffer of @p bytes bytes for one block's samples.
+    std::span<std::byte> staging(std::uint64_t bytes) {
+        if (m_stage.size() < bytes) {
+            m_stage.resize(static_cast<std::size_t>(bytes));
+        }
+        return {m_stage.data(), static_cast<std::size_t>(bytes)};
+    }
+
+    /// The whole (selected) payload of a block.
+    void read_whole(const Block& block, std::span<std::byte> out) {
+        verify(block);
+        file_for(block.file_index).read_at(block.payload, out);
+    }
+
+    /// Samples `[into, into + take)` of a data block. Channel-major data
+    /// lands channel by channel at `((c * dest_nsamps) + dest_first)` samples
+    /// (channel order reversed if asked); time-major data lands contiguously
+    /// at sample `dest_first`. Each channel is one positioned read.
+    void read_span(const Block& block,
+                   std::uint64_t into,
+                   std::uint64_t take,
+                   std::span<std::byte> dest,
+                   std::uint64_t dest_nsamps,
+                   std::uint64_t dest_first,
+                   bool reverse_channels,
+                   bool offset_binary) {
+        verify(block);
+        const auto& file = file_for(block.file_index);
+        if (!m_layout.channel_major) {
+            const auto slice =
+                dest.subspan(static_cast<std::size_t>(dest_first * m_stride),
+                             static_cast<std::size_t>(take * m_stride));
+            file.read_at(block.payload + (into * m_stride), slice);
+            if (offset_binary && m_layout.offset_binary) {
+                detail::apply_offset_binary(slice);
+            }
+            return;
+        }
+        const auto pol = m_stride / m_header.nchan;
+        if (into == 0U && take == block.native_ntime && dest_first == 0U &&
+            dest_nsamps == take &&
+            (!reverse_channels || m_header.nchan == 1U)) {
+            // A whole block in recorded order is the selected payload as it
+            // sits on disk: one read.
+            const auto slice =
+                dest.first(static_cast<std::size_t>(block.payload_bytes));
+            file.read_at(block.payload, slice);
+            if (offset_binary && m_layout.offset_binary) {
+                detail::apply_offset_binary(slice);
+            }
+            return;
+        }
+        for (std::uint64_t c = 0; c < m_header.nchan; ++c) {
+            const auto dest_c =
+                reverse_channels ? (m_header.nchan - 1U - c) : c;
+            const auto slice =
+                dest.subspan(static_cast<std::size_t>(
+                                 ((dest_c * dest_nsamps) + dest_first) * pol),
+                             static_cast<std::size_t>(take * pol));
+            file.read_at(block.payload +
+                             (((c * block.native_ntime) + into) * pol),
+                         slice);
+            if (offset_binary && m_layout.offset_binary) {
+                detail::apply_offset_binary(slice);
+            }
+        }
+    }
+
+    /// Drop a block's cached pages once the reader has passed its end.
+    void finish(const Block& block, std::uint64_t reached) {
+        if (block.is_gap || reached < block.valid || !m_drop_cache) {
+            return;
+        }
+        file_for(block.file_index)
+            .release(block.disk_payload, block.native_ntime * m_disk_stride);
     }
 
     void adopt(const GuppiHeader& header,
@@ -1013,7 +1191,10 @@ private:
     std::uint64_t m_chan_begin{0};
     std::uint64_t m_chan_end{0};
     std::vector<std::byte> m_scratch_bytes;
+    std::vector<std::byte> m_stage;
     std::vector<StoredFile> m_files;
+    std::vector<std::size_t> m_open;
+    bool m_drop_cache{true};
     std::vector<Block> m_blocks;
     GuppiHeader m_proto;
     detail::BasebandLayout m_layout;
@@ -1050,8 +1231,7 @@ inline GuppiSet GuppiSet::open(std::span<const std::filesystem::path> files,
     };
     std::vector<Group> groups;
     for (const auto& file : files) {
-        RawReader raw(file);
-        const auto header = raw.read_header();
+        const auto header = GuppiReader::first_header(file);
         if (!header.has_key("OBSFREQ")) {
             throw FormatError("psrio: GUPPI header missing OBSFREQ");
         }
@@ -1077,6 +1257,7 @@ inline GuppiSet GuppiSet::open(std::span<const std::filesystem::path> files,
     StitchOptions stitch{
         .require_contiguous = options.require_contiguous,
         .start_samples      = {},
+        .nthreads           = options.nthreads,
     };
     bool counted = true;
     for (auto& group : groups) {
@@ -1095,6 +1276,7 @@ inline GuppiSet GuppiSet::open(std::span<const std::filesystem::path> files,
         }
         GuppiReader reader(std::span<const std::filesystem::path>(
             ordered.data(), ordered.size()));
+        reader.set_drop_cache(options.drop_cache);
         if (options.freq_range_mhz) {
             const auto [low, high] = *options.freq_range_mhz;
             const auto [begin, end] =
