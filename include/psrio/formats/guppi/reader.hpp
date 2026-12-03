@@ -1089,7 +1089,7 @@ private:
                         static_cast<std::uint64_t>(diff) *
                         (block.valid / static_cast<std::uint64_t>(step));
                 } else {
-                    const auto width = packet_width(header);
+                    const auto width = header.packet_bytes();
                     if (width > 0 && m_disk_stride > 0) {
                         dropped_samps =
                             (static_cast<std::uint64_t>(diff) * width) /
@@ -1184,49 +1184,21 @@ private:
         if (!header.has_key("PKTSIZE")) {
             return valid_samples;
         }
-        auto packet = header.int_or("PKTSIZE", std::int64_t{0});
+        const auto packet = header.int_or("PKTSIZE", std::int64_t{0});
         if (packet <= 0) {
             throw ValidationError("psrio: GUPPI PKTSIZE must be positive");
         }
-        const auto format = header.string_or("PKTFMT", "");
-        if (equals_ignore_case(format, "VDIF") && header.complex_npol() == 2 &&
-            packet <= (std::numeric_limits<std::int64_t>::max() / 2)) {
-            packet *= 2;
+        if (equals_ignore_case(header.string_or("PKTFMT", ""), "1SFA") &&
+            header.int_or("NBITS", std::int64_t{8}) == 2 && packet % 4 != 0) {
+            throw ValidationError(
+                "psrio: GUPPI 2-bit PKTSIZE is not divisible by 4");
         }
-        if (equals_ignore_case(format, "1SFA") &&
-            header.int_or("NBITS", std::int64_t{8}) == 2) {
-            if (packet % 4 != 0) {
-                throw ValidationError(
-                    "psrio: GUPPI 2-bit PKTSIZE is not divisible by 4");
-            }
-            packet /= 4;
-        }
-        const auto width = static_cast<std::uint64_t>(packet);
+        const auto width = header.packet_bytes();
         if (width == 0U || valid_bytes % width != 0U) {
             throw ValidationError(
                 "psrio: GUPPI valid block is not a whole number of packets");
         }
         return valid_bytes / width;
-    }
-
-    [[nodiscard]] static std::uint64_t packet_width(const GuppiHeader& header) {
-        if (!header.has_key("PKTSIZE")) {
-            return 0;
-        }
-        auto packet = header.int_or("PKTSIZE", std::int64_t{0});
-        if (packet <= 0) {
-            return 0;
-        }
-        const auto format = header.string_or("PKTFMT", "");
-        if (equals_ignore_case(format, "VDIF") && header.complex_npol() == 2 &&
-            packet <= (std::numeric_limits<std::int64_t>::max() / 2)) {
-            packet *= 2;
-        }
-        if (equals_ignore_case(format, "1SFA") &&
-            header.int_or("NBITS", std::int64_t{8}) == 2) {
-            packet /= 4;
-        }
-        return static_cast<std::uint64_t>(packet);
     }
 
     [[nodiscard]] static bool equals_ignore_case(std::string_view left,

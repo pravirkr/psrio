@@ -19,6 +19,7 @@ All notable changes to this project will be documented in this file.
   - Quoted numeric header cards (Breakthrough Listen's `DIRECTIO = '1'`) are read as numbers; these files did not open before.
   - GUPPI data from several antennas (`NANTS > 1`): `read_native` keeps one row per antenna and channel and `read_block` transposes them correctly; group reads and channel selection refuse it instead of returning scrambled bytes.
   - `freq_range_mhz` does not open the files of bands outside the range. A GUPPI read that fails part way (for example on a block header that does not match the index) leaves the cursor where it was.
+  - GUPPI start times use the packet width that `PKTIDX` counts, so `tstart` changes for dual-polarisation VDIF and 2-bit 1SFA files: it moved half and four times as far per `PKTIDX` step as the data does.
 - **Library**:
   - `SearchFile`/`SearchStream::read_products()` unpack every stored product as dspsr does.
   - `psrfits/fits_writer.hpp`, `psrfits/archive.hpp` (`write_fold_archive`), `psrfits/extract.hpp` (`fold_window`, `fold_multiband_window`), and `detail/mjd.hpp`.

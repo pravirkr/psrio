@@ -2013,6 +2013,46 @@ TEST_CASE("GuppiReader leaves the cursor in place when a read fails",
     CHECK(first == counting_bytes(16, 1));
 }
 
+TEST_CASE("GUPPI start times follow the packet counter's width",
+          "[baseband][guppi]") {
+    // Two blocks PKTIDX 0 and 2 continue each other (no gap), so the second
+    // block's start time is one block of samples after the first's.
+    const auto check = [](std::string_view format, std::string_view nbits,
+                          std::string_view blocsize, std::string_view pktsize,
+                          std::size_t payload, double block_seconds) {
+        std::array<std::vector<std::byte>, 2> blocks;
+        for (std::size_t block = 0; block < 2; ++block) {
+            const auto card = "PKTIDX  = " + std::to_string(2 * block);
+            const std::array<std::string_view, 12> cards = {
+                "OBSNCHAN= 1",      "NPOL    = 2",   nbits,
+                blocsize,           pktsize,         format,
+                "OBSFREQ = 1000.0", "CHAN_BW = 1.0", "TBIN    = 1.0e-6",
+                "STT_IMJD= 1",      "STT_SMJD= 0",   card,
+            };
+            blocks[block] = block_of(cards, payload, 1);
+        }
+        std::vector<std::byte> joined = blocks[0];
+        append_bytes(joined, blocks[1]);
+        const TempFile both(joined);
+        const TempFile first(blocks[0]);
+        const TempFile second(blocks[1]);
+        const GuppiReader reader(both.path());
+        CHECK(reader.dropped_samples() == 0U);
+        const auto seconds = (GuppiReader(second.path()).tstart() -
+                              GuppiReader(first.path()).tstart()) *
+                             86400.0;
+        CHECK(std::abs(seconds - block_seconds) < 1e-9);
+    };
+    SECTION("dual-pol VDIF") {
+        check("PKTFMT  = 'VDIF'", "NBITS   = 8", "BLOCSIZE= 16", "PKTSIZE = 4",
+              16, 4.0e-6);
+    }
+    SECTION("2-bit 1SFA") {
+        check("PKTFMT  = '1SFA'", "NBITS   = 2", "BLOCSIZE= 8", "PKTSIZE = 16",
+              8, 8.0e-6);
+    }
+}
+
 TEST_CASE("FrequencyStitch rejects start times it cannot place on a grid",
           "[baseband][stitch]") {
     const auto stitch_with = [](double low_start, double high_start) {
