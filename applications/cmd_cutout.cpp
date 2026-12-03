@@ -31,6 +31,12 @@ namespace {
 
 namespace psrfits = ::psrio::formats::psrfits;
 
+/// Window length: samples per bin and the whole window, in samples.
+struct WindowLength {
+    std::uint64_t per_bin{0};
+    std::uint64_t nsamples{0};
+};
+
 struct CutoutOptions {
     std::vector<std::filesystem::path> inputs;
     std::filesystem::path output;
@@ -213,9 +219,8 @@ void run_cutout(const CutoutOptions& opts, const Context& ctx) {
         return static_cast<std::size_t>(nvals);
     };
 
-    const auto compute_window_samples =
-        [&](const psrfits::DspsrBand& band,
-            double rate) -> std::pair<std::uint64_t, std::uint64_t> {
+    const auto compute_window_samples = [&](const psrfits::DspsrBand& band,
+                                            double rate) -> WindowLength {
         std::uint64_t wanted = 0;
         if (opts.length_seconds.has_value()) {
             if (!(*opts.length_seconds > 0.0)) {
@@ -232,7 +237,10 @@ void run_cutout(const CutoutOptions& opts, const Context& ctx) {
         }
         wanted             = std::max<std::uint64_t>(wanted, opts.nbin);
         const auto per_bin = (wanted + opts.nbin - 1U) / opts.nbin;
-        return {per_bin, per_bin * opts.nbin};
+        return WindowLength{
+            .per_bin  = per_bin,
+            .nsamples = per_bin * opts.nbin,
+        };
     };
 
     const auto resolve_output_path =
@@ -310,9 +318,10 @@ void run_cutout(const CutoutOptions& opts, const Context& ctx) {
                      backend);
         }
 
-        const double rate = plan.band.rate;
-        const auto [per_bin, nsamples] =
-            compute_window_samples(plan.band, rate);
+        const double rate     = plan.band.rate;
+        const auto window_len = compute_window_samples(plan.band, rate);
+        const auto per_bin    = window_len.per_bin;
+        const auto nsamples   = window_len.nsamples;
         ctx.info("psrio cutout: stitching {} frequency bands ({:.3f} .. "
                  "{:.3f} MHz, {} chan)",
                  plan.subbands.size(), plan.band.frequencies.front(),
@@ -438,7 +447,11 @@ void run_cutout(const CutoutOptions& opts, const Context& ctx) {
         stream.nchans(), rate, opts.dm, opts.dedisperse);
 
     // Window length: whole samples per bin.
-    const auto [per_bin, nsamples] = compute_window_samples(band, rate);
+    // Named fields, not a structured binding: clang 18 with OpenMP cannot
+    // capture a structured binding in a lambda.
+    const auto window_len = compute_window_samples(band, rate);
+    const auto per_bin    = window_len.per_bin;
+    const auto nsamples   = window_len.nsamples;
 
     const auto need = psrfits::required_input_samples(nsamples, band);
     std::optional<std::uint64_t> max_first;

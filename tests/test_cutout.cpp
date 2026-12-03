@@ -446,7 +446,7 @@ TEST_CASE("write_fold_archive writes a readable fold-mode PSRFITS file",
                               cell),
         pf::detail::require_column(table, "DAT_OFFS"), offsets);
     const auto& data = pf::detail::require_column(table, "DATA");
-    CHECK(data.repeat == 4U * 8U * 64U);
+    CHECK(data.repeat == std::uint64_t{4} * 8U * 64U);
     std::vector<double> stored(static_cast<std::size_t>(data.repeat));
     pf::detail::load_reals(pf::detail::read_cell(source, table, 0, data, cell),
                            data, stored);
