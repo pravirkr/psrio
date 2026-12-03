@@ -344,6 +344,16 @@ public:
     }
     [[nodiscard]] bool fswap_enabled() const noexcept { return m_fswap; }
 
+    /// Release staging/read-ahead buffers and close OS descriptors on all
+    /// currently open member files (reopened on demand if read again).
+    void release_buffers() {
+        for (auto& file : m_files) {
+            if (file.reader.has_value()) {
+                file.reader->close_handle();
+            }
+        }
+    }
+
     void seek(std::uint64_t sample);
     void rewind() { seek(0); }
     void skip(std::int64_t delta) {
@@ -357,6 +367,21 @@ public:
     static std::uint64_t read_samples(std::uint64_t count,
                                       std::span<std::uint16_t> dest);
     std::uint64_t read_bytes(std::uint64_t nbytes, std::span<std::byte> dest);
+
+    /// Every stored product, `[time][pol][chan]`, across files
+    /// (see SearchFile::read_products).
+    std::uint64_t read_products(std::uint64_t count, std::span<float> dest) {
+        return read_across(
+            count, dest, m_npol * m_nchan,
+            [](SearchFile& reader, std::uint64_t take, std::span<float> piece) {
+                return reader.read_products(take, piece);
+            });
+    }
+
+    /// Floats per sample from read_products(): NPOL * NCHAN.
+    [[nodiscard]] std::uint64_t product_values() const noexcept {
+        return m_npol * m_nchan;
+    }
 
     template <typename T>
         requires std::same_as<T, float> || std::same_as<T, std::uint8_t> ||
@@ -418,7 +443,7 @@ private:
 
     void init_metadata(const SearchFile& first);
     void ensure_lazy_file(std::size_t idx);
-    void prefetch_window(std::size_t from_idx);
+    void prefetch_window(std::size_t from_idx, std::uint64_t first_local = 0);
     void publish_progress(std::size_t idx) const noexcept;
     [[nodiscard]] std::size_t index_at(std::uint64_t sample) const;
 
@@ -538,13 +563,15 @@ inline void SearchStream::ensure_lazy_file(std::size_t idx) {
     entry.reader.emplace(std::move(reader));
 }
 
-inline void SearchStream::prefetch_window(std::size_t from_idx) {
+inline void SearchStream::prefetch_window(std::size_t from_idx,
+                                          std::uint64_t first_local) {
     const auto end = std::min(from_idx + m_prefetch_files, m_files.size());
     for (std::size_t k = from_idx; k < end; ++k) {
         if (m_lazy) {
             ensure_lazy_file(k);
         }
-        m_files[k].open_reader().prefetch_start();
+        m_files[k].open_reader().prefetch_start(k == from_idx ? first_local
+                                                              : 0U);
     }
 }
 
@@ -748,11 +775,12 @@ inline void SearchStream::seek(std::uint64_t sample) {
         if (sample == 0U) {
             m_sample               = 0U;
             m_current_idx          = 0U;
+            m_last_index           = 0U;
             m_bytes_before_current = 0U;
             publish_progress(0U);
             return;
         }
-        while (!m_all_opened && sample > m_nsamples) {
+        while (!m_all_opened && sample >= m_nsamples) {
             const auto next = m_opened_files;
             ensure_lazy_file(next);
             m_files[next].reader.reset();
@@ -762,6 +790,7 @@ inline void SearchStream::seek(std::uint64_t sample) {
         }
         m_sample               = sample;
         m_current_idx          = index_at(sample);
+        m_last_index           = m_current_idx;
         m_bytes_before_current = 0U;
         for (std::size_t i = 0; i < m_current_idx; ++i) {
             m_bytes_before_current += m_files[i].bytes;
@@ -775,23 +804,25 @@ inline void SearchStream::seek(std::uint64_t sample) {
 }
 
 inline std::size_t SearchStream::index_at(std::uint64_t sample) const {
-    if (m_last_index < m_files.size()) {
+    const auto limit = m_lazy ? m_opened_files : m_files.size();
+    if (m_last_index < limit) {
         const auto& cached = m_files[m_last_index];
         if (sample >= cached.first && sample < cached.first + cached.count) {
             return m_last_index;
         }
-        if (m_last_index + 1U < m_files.size()) {
+        if (m_last_index + 1U < limit) {
             const auto& next = m_files[m_last_index + 1U];
             if (sample >= next.first && sample < next.first + next.count) {
                 return m_last_index + 1U;
             }
         }
     }
-    const auto it = std::ranges::upper_bound(
-        m_files, sample, std::less<>{},
+    const auto end = m_files.begin() + static_cast<std::ptrdiff_t>(limit);
+    const auto it  = std::ranges::upper_bound(
+        m_files.begin(), end, sample, std::less<>{},
         [](const File& entry) { return entry.first + entry.count; });
-    if (it == m_files.end()) {
-        return m_files.size() - 1U;
+    if (it == end) {
+        return limit - 1U;
     }
     return static_cast<std::size_t>(it - m_files.begin());
 }
@@ -828,14 +859,14 @@ inline std::uint64_t SearchStream::read_across(std::uint64_t count,
             if (m_current_idx >= m_files.size()) {
                 break;
             }
-            const auto idx = m_current_idx;
-            prefetch_window(idx);
+            const auto idx   = m_current_idx;
+            const auto local = (m_sample + done) - m_files[idx].first;
+            prefetch_window(idx, local);
             auto& file = m_files[idx];
             auto& cur  = file.open_reader();
             publish_progress(idx);
-            const auto local = (m_sample + done) - file.first;
-            const auto room  = file.count - local;
-            const auto take  = std::min(room, count - done);
+            const auto room = file.count - local;
+            const auto take = std::min(room, count - done);
             cur.seek(local);
             const auto piece =
                 dest.subspan(static_cast<std::size_t>(done * per_sample),
@@ -873,14 +904,14 @@ inline std::uint64_t SearchStream::read_across(std::uint64_t count,
     const auto to_read = std::min(count, m_nsamples - m_sample);
     std::uint64_t done = 0;
     while (done < to_read) {
-        const auto idx = index_at(m_sample + done);
-        m_last_index   = idx;
-        prefetch_window(idx);
-        auto& file       = m_files[idx];
-        auto& cur        = file.open_reader();
-        const auto local = (m_sample + done) - file.first;
-        const auto room  = file.count - local;
-        const auto take  = std::min(room, to_read - done);
+        const auto idx   = index_at(m_sample + done);
+        m_last_index     = idx;
+        const auto local = (m_sample + done) - m_files[idx].first;
+        prefetch_window(idx, local);
+        auto& file      = m_files[idx];
+        auto& cur       = file.open_reader();
+        const auto room = file.count - local;
+        const auto take = std::min(room, to_read - done);
         cur.seek(local);
         const auto piece =
             dest.subspan(static_cast<std::size_t>(done * per_sample),

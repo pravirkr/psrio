@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+- **CLI**: `cutout` writes one burst-centred PSRCHIVE fold-mode archive from search-mode PSRFITS, replacing `dspsr -s -c T -T T -b -D [-K] -scloffs`. Stored data and headers match dspsr byte for byte on Parkes UWL, with and without `-K`. Reads 1, 2, 4, 8, and 16-bit data, stitches frequency sub-bands into one archive, and adds `--cont` and `--max-memory`.
+- **digifil and multi-file streams** (HPC scaling):
+  - Inputs from globs, `--file-list`, or `@filelist`; `--cont` joins files in the given order and opens them lazily, as dspsr `-cont`.
+  - Multi-file streams sort chronologically, open PSRFITS in O(1) per file, and prefetch several files at once; `--io-buffer-mb` sets the I/O budget.
+  - `--progress`, atomic `.psrio.part` output, and `--drop-cache` (replaces `PSRIO_DROP_CACHE`).
+- **Library**:
+  - `SearchFile`/`SearchStream::read_products()` unpack every stored product as dspsr does.
+  - `psrfits/fits_writer.hpp`, `psrfits/archive.hpp` (`write_fold_archive`), `psrfits/extract.hpp` (`fold_window`, `fold_multiband_window`), and `detail/mjd.hpp`.
+  - PSRFITS read-ahead starts at the seeked sample instead of the file start.
+
 ## [0.6.0] - 2026-11-16
 
 - **Behaviour changes**:

@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include "cutout_fixture.hpp"
 #include "psrfits_bytes.hpp"
 
 #ifdef PSRIO_CLI_HAS_DMT
@@ -20,7 +21,9 @@
 #include <initializer_list>
 #include <ios>
 #include <psrio/block_source.hpp>
+#include <psrio/detail/rfile.hpp>
 #include <psrio/digifil.hpp>
+#include <psrio/formats/psrfits/table.hpp>
 #include <psrio/formats/sigproc.hpp>
 #include <psrio/timeseries.hpp>
 #include <span>
@@ -849,6 +852,138 @@ TEST_CASE("psrio joins contiguous filterbanks in time", "[cli][stream]") {
     CHECK(psrio_run(
               {"inspect", first.string(), gapped.string(), "-k", "nsamples"})
               .code == 1);
+}
+
+TEST_CASE("psrio cutout writes one burst-centred archive", "[cli][cutout]") {
+    const TempDir dir;
+    const psrio::test::BurstFixture fixture;
+    const auto input = dir.path() / "burst.sf";
+    fixture.write(input, 0, fixture.nrows);
+    // Pulse at output sample 512 at the band centre: MJD 59630 + 3600.5 s
+    // + 0.512 s.
+    const std::string toa = "59630.041678379629630";
+
+    const auto dedispersed = dir / "k.ar";
+    require_ok(psrio_run({"cutout", input.string(), "-D", "50", "-K", "-b",
+                          "32", "-T", "0.128", "--scloffs", "--toa", toa,
+                          "--toa-freq", "centre", "-O", dedispersed}));
+    {
+        const psrio::detail::ReadFile file(dedispersed);
+        const auto table = psrio::formats::psrfits::detail::parse_search(
+            psrio::formats::psrfits::detail::Source(file), dedispersed);
+        CHECK(table.primary.value("OBS_MODE") == "PSR");
+        CHECK(table.subint.integer("NBIN") == 32);
+        CHECK(table.subint.number("DM") == 50.0);
+        CHECK(table.nrows == 1U);
+    }
+
+    // Without -K the window defaults to twice the sweep plus 10%.
+    const auto swept = dir / "nok.ar";
+    const auto result =
+        psrio_run({"-v", "cutout", input.string(), "-D", "50", "-b", "16",
+                   "--toa", toa, "--toa-freq", "centre", "-O", swept});
+    require_ok(result);
+    CHECK(fs::exists(swept));
+    CHECK(result.err.find("per bin") != std::string::npos);
+
+    const auto both = psrio_run({"cutout", input.string(), "-D", "50", "-b",
+                                 "16", "--toa", toa, "-S", "0.1"});
+    CHECK(both.code != 0);
+    const auto no_length = psrio_run(
+        {"cutout", input.string(), "-D", "50", "-K", "-b", "16", "-S", "0.1"});
+    CHECK(no_length.code != 0);
+    CHECK(no_length.err.find("-T") != std::string::npos);
+
+    // Out-of-range --toa and -S report usable bounds.
+    const auto early_toa = psrio_run(
+        {"cutout", input.string(), "-D", "50", "-K", "-b", "16", "-T", "0.128",
+         "--toa", "59630.041666666666667", "--toa-freq", "centre"});
+    CHECK(early_toa.code != 0);
+    CHECK(early_toa.err.find("usable --toa range") != std::string::npos);
+
+    const auto late_toa = psrio_run(
+        {"cutout", input.string(), "-D", "50", "-K", "-b", "16", "-T", "0.128",
+         "--toa", "59630.041700000000000", "--toa-freq", "centre"});
+    CHECK(late_toa.code != 0);
+    CHECK(late_toa.err.find("usable --toa range") != std::string::npos);
+
+    const auto late_start =
+        psrio_run({"cutout", input.string(), "-D", "50", "-K", "-b", "16", "-T",
+                   "0.128", "-S", "5.0"});
+    CHECK(late_start.code != 0);
+    CHECK(late_start.err.find("usable -S range") != std::string::npos);
+
+    const auto too_long = psrio_run({"cutout", input.string(), "-D", "50", "-K",
+                                     "-b", "16", "-T", "10.0", "-S", "0.2"});
+    CHECK(too_long.code != 0);
+    CHECK(too_long.err.find("dispersion sweep") != std::string::npos);
+
+    // --max-memory rejects oversized buffers and accepts 0 (unlimited).
+    const auto tiny_mem =
+        psrio_run({"cutout", input.string(), "-D", "50", "-K", "-b", "32", "-T",
+                   "0.128", "--toa", toa, "--toa-freq", "centre",
+                   "--max-memory", "1K", "-O", dir / "tiny.ar"});
+    CHECK(tiny_mem.code != 0);
+    CHECK(tiny_mem.err.find("--max-memory") != std::string::npos);
+
+    const auto bad_mem = psrio_run(
+        {"cutout", input.string(), "-D", "50", "-K", "-b", "32", "-T", "0.128",
+         "--toa", toa, "--toa-freq", "centre", "--max-memory", "abc"});
+    CHECK(bad_mem.code != 0);
+
+    require_ok(
+        psrio_run({"cutout", input.string(), "-D", "50", "-K", "-b", "32", "-T",
+                   "0.128", "--toa", toa, "--toa-freq", "centre",
+                   "--max-memory", "0", "-O", dir / "unlim.ar"}));
+
+    // --cont opens multi-file inputs lazily and skips timestamp contiguity
+    // checks, matching eager cutout on contiguous files.
+    const auto part_a = dir.path() / "part_a.sf";
+    const auto part_b = dir.path() / "part_b.sf";
+    const auto part_c = dir.path() / "part_gap.sf";
+    fixture.write(part_a, 0, 8);
+    fixture.write(part_b, 8, 8);
+    fixture.write(part_c, 12, 4); // timestamp gap after part_a
+    const auto gapped_eager =
+        psrio_run({"cutout", part_a.string(), part_c.string(), "-D", "50", "-K",
+                   "-b", "32", "-T", "0.128", "--toa", toa, "--toa-freq",
+                   "centre", "-O", dir / "gap_fail.ar"});
+    CHECK(gapped_eager.code != 0);
+    require_ok(
+        psrio_run({"--cont", "cutout", part_a.string(), part_b.string(), "-D",
+                   "50", "-K", "-b", "32", "-T", "0.128", "--scloffs", "--toa",
+                   toa, "--toa-freq", "centre", "-O", dir / "cont_ok.ar"}));
+    CHECK(fs::exists(dir / "cont_ok.ar"));
+
+    // Multi-band cutout stitches frequency sub-bands (even with time-split
+    // sub-bands and per-band STT_OFFS offsets) into one combined archive.
+    const auto mb0_a = dir.path() / "mb0_a.sf";
+    const auto mb0_b = dir.path() / "mb0_b.sf";
+    const auto mb1   = dir.path() / "mb1.sf";
+    const auto mb2   = dir.path() / "mb2.sf";
+    fixture.write_subband(mb0_a, 0, 8, 0, 2, 0.0042);
+    fixture.write_subband(mb0_b, 8, 8, 0, 2, 0.0042);
+    fixture.write_subband(mb1, 0, 16, 2, 2, -0.0027);
+    fixture.write_subband(mb2, 0, 16, 4, 4, 0.0000);
+    const auto mb_out = dir / "multiband.ar";
+    const auto mb_res =
+        psrio_run({"-v",         "cutout",       mb2.string(), mb0_b.string(),
+                   mb1.string(), mb0_a.string(), "-D",         "50",
+                   "-K",         "-b",           "32",         "-T",
+                   "0.128",      "--scloffs",    "--toa",      toa,
+                   "--toa-freq", "centre",       "-O",         mb_out});
+    require_ok(mb_res);
+    CHECK(mb_res.err.find("stitching 3 frequency bands") != std::string::npos);
+    const psrio::detail::ReadFile mb_file(mb_out);
+    const psrio::formats::psrfits::detail::Source mb_source(mb_file);
+    const auto mb_table =
+        psrio::formats::psrfits::detail::parse_search(mb_source, mb_out);
+    CHECK(mb_table.primary.number("OBSFREQ") ==
+          Catch::Approx(psrio::test::BurstFixture::kObsFreq));
+    CHECK(mb_table.primary.number("OBSBW") ==
+          Catch::Approx(psrio::test::BurstFixture::kObsBw));
+    CHECK(mb_table.primary.integer("OBSNCHAN") ==
+          psrio::test::BurstFixture::kNchan);
 }
 
 TEST_CASE("psrio digifil supports globs, file lists, verbose progress, and "

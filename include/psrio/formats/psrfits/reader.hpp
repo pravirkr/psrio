@@ -48,6 +48,7 @@ struct DataLayout {
     int group{1};
     int stride{0};
     bool fast{false};
+    bool little_endian_i16{false};
 };
 
 struct PolPlan {
@@ -105,18 +106,21 @@ struct PolPlan {
             fmt::format("psrio: NCHAN {} is not a whole number of {}-bit bytes",
                         nchan, nbits));
     }
-    if (nbits < 8 && nsblk % samples_per_byte != 0) {
-        throw FormatError(
-            fmt::format("psrio: NSBLK {} is not a whole number of {}-bit bytes",
-                        nsblk, nbits));
+    const int packed_chan    = nbits < 8 ? (nchan * nbits) / 8 : nchan;
+    const bool can_pack_time = nbits < 8 && (nsblk % samples_per_byte == 0);
+    const int default_time   = can_pack_time ? nsblk / samples_per_byte : nsblk;
+    int default_chan         = nchan;
+    if (nbits < 8) {
+        default_chan = can_pack_time ? nchan : packed_chan;
+    } else if (nbits == 16 && data.element_bytes == 1U) {
+        default_chan = nchan * 2;
     }
-    const int time_len = nbits < 8 ? nsblk / samples_per_byte : nsblk;
     std::vector<int> tdim;
     const auto tdim_key = fmt::format("TDIM{}", field);
     if (header.contains(tdim_key)) {
         tdim = parse_tdim(header.value(tdim_key));
     } else {
-        tdim = {nchan, npol, time_len};
+        tdim = {default_chan, npol, default_time};
     }
     if (tdim.size() != 3U) {
         throw FormatError(fmt::format(
@@ -135,14 +139,20 @@ struct PolPlan {
     DataLayout layout;
     layout.shape     = {tdim[2], tdim[1], tdim[0]};
     layout.elem_size = static_cast<int>(data.element_bytes);
-    if ((nbits == 16 && layout.elem_size != 2) ||
-        (nbits != 16 && layout.elem_size != 1)) {
+    if (nbits == 16) {
+        if (layout.elem_size != 2 && layout.elem_size != 1) {
+            throw FormatError(
+                fmt::format("psrio: 16-bit DATA element size is {} byte(s)",
+                            layout.elem_size));
+        }
+        layout.little_endian_i16 = (layout.elem_size == 1);
+    } else if (layout.elem_size != 1) {
         throw FormatError(
             fmt::format("psrio: {}-bit DATA element size is {} byte(s)", nbits,
                         layout.elem_size));
     }
-    const std::array<int, 3> wanted{time_len, npol, nchan};
-    constexpr auto kPerms = std::to_array<std::array<int, 3>>({
+
+    constexpr auto kPerms  = std::to_array<std::array<int, 3>>({
         std::array<int, 3>{0, 1, 2},
         std::array<int, 3>{0, 2, 1},
         std::array<int, 3>{1, 0, 2},
@@ -150,32 +160,74 @@ struct PolPlan {
         std::array<int, 3>{2, 0, 1},
         std::array<int, 3>{2, 1, 0},
     });
-    int chosen            = -1;
-    if (layout.shape == wanted) {
-        chosen = 0;
-    } else {
+    const auto match_shape = [&](int want_time, int want_chan) -> int {
+        const std::array<int, 3> wanted{want_time, npol, want_chan};
+        if (layout.shape == wanted) {
+            return 0;
+        }
+        int found = -1;
         for (std::size_t index = 0; index < kPerms.size(); ++index) {
             const auto& perm = kPerms[index];
-            if (layout.shape[static_cast<std::size_t>(perm[0])] == time_len &&
+            if (layout.shape[static_cast<std::size_t>(perm[0])] == want_time &&
                 layout.shape[static_cast<std::size_t>(perm[1])] == npol &&
-                layout.shape[static_cast<std::size_t>(perm[2])] == nchan) {
-                if (chosen >= 0) {
+                layout.shape[static_cast<std::size_t>(perm[2])] == want_chan) {
+                if (found >= 0) {
                     throw FormatError(fmt::format(
                         "psrio: DATA shape ({}, {}, {}) is ambiguous for "
                         "time {}, pol {}, chan {}",
                         layout.shape[0], layout.shape[1], layout.shape[2],
-                        time_len, npol, nchan));
+                        want_time, npol, want_chan));
                 }
-                chosen = static_cast<int>(index);
+                found = static_cast<int>(index);
             }
         }
+        return found;
+    };
+
+    int time_len  = nsblk;
+    int want_chan = layout.little_endian_i16 ? (nchan * 2) : nchan;
+    int chosen    = -1;
+    if (nbits < 8) {
+        // Sub-byte PSRFITS uses either (NCHAN, NPOL, NSBLK/spb) or
+        // (NCHAN*NBITS/8, NPOL, NSBLK). Check exact canonical axis order for
+        // both conventions before trying permutations.
+        if (can_pack_time &&
+            layout.shape ==
+                std::array<int, 3>{nsblk / samples_per_byte, npol, nchan}) {
+            time_len  = nsblk / samples_per_byte;
+            want_chan = nchan;
+            chosen    = 0;
+        } else if (layout.shape ==
+                   std::array<int, 3>{nsblk, npol, packed_chan}) {
+            time_len  = nsblk;
+            want_chan = packed_chan;
+            chosen    = 0;
+        } else {
+            if (can_pack_time) {
+                time_len  = nsblk / samples_per_byte;
+                want_chan = nchan;
+                chosen    = match_shape(time_len, want_chan);
+            }
+            if (chosen < 0) {
+                time_len  = nsblk;
+                want_chan = packed_chan;
+                chosen    = match_shape(time_len, want_chan);
+            }
+            if (chosen < 0 && !can_pack_time) {
+                throw FormatError(fmt::format(
+                    "psrio: NSBLK {} is not a whole number of {}-bit bytes",
+                    nsblk, nbits));
+            }
+        }
+    } else {
+        chosen = match_shape(time_len, want_chan);
     }
     if (chosen < 0) {
         throw FormatError(fmt::format(
             "psrio: DATA shape ({}, {}, {}) does not match time {}, pol {}, "
             "chan {}",
             layout.shape[0], layout.shape[1], layout.shape[2], time_len, npol,
-            nchan));
+            want_chan));
     }
     const auto& perm = kPerms[static_cast<std::size_t>(chosen)];
     layout.time_axis = perm[0];
@@ -183,7 +235,8 @@ struct PolPlan {
     layout.chan_axis = perm[2];
     const int chan_len =
         layout.shape[static_cast<std::size_t>(layout.chan_axis)];
-    layout.stride = nbits < 8 ? (nchan * nbits) / 8 : nchan * layout.elem_size;
+    layout.stride =
+        nbits < 8 ? packed_chan : (nchan * 2 / (nbits == 16 ? 1 : 2));
     const int byte_len = chan_len * layout.elem_size;
     if (layout.stride <= 0 || byte_len % layout.stride != 0) {
         throw FormatError(
@@ -200,7 +253,7 @@ struct PolPlan {
     layout.fast = nbits >= 8 && layout.group == 1 && layout.time_axis == 0 &&
                   layout.pol_axis == 1 && layout.chan_axis == 2 &&
                   layout.shape[0] == time_len && layout.shape[1] == npol &&
-                  layout.shape[2] == nchan;
+                  layout.shape[2] == want_chan;
     return layout;
 }
 
@@ -212,36 +265,6 @@ struct PolPlan {
             fmt::format("psrio: PSRFITS {} {} is not usable", name, value));
     }
     return static_cast<int>(value);
-}
-
-/// Optional numeric card that ignores PSRFITS template unset placeholders
-/// (empty string or "*").
-[[nodiscard]] inline std::optional<double>
-find_optional_number(const Cards& cards, std::string_view key) {
-    const auto text = cards.find(key);
-    if (!text.has_value()) {
-        return std::nullopt;
-    }
-    const auto cleaned = trim(*text);
-    if (cleaned.empty() || cleaned == "*") {
-        return std::nullopt;
-    }
-    return cards.find_number(key);
-}
-
-/// Optional integer card that ignores PSRFITS template unset placeholders
-/// (empty string or "*").
-[[nodiscard]] inline std::optional<std::int64_t>
-find_optional_integer(const Cards& cards, std::string_view key) {
-    const auto text = cards.find(key);
-    if (!text.has_value()) {
-        return std::nullopt;
-    }
-    const auto cleaned = trim(*text);
-    if (cleaned.empty() || cleaned == "*") {
-        return std::nullopt;
-    }
-    return cards.find_integer(key);
 }
 
 } // namespace psrio::formats::psrfits::detail
@@ -422,9 +445,9 @@ public:
         m_read_ahead_blocks = std::max<std::size_t>(blocks, 1U);
     }
 
-    /// Start streaming DATA from the beginning of this file on a background
-    /// thread before the first read_samples() call.
-    void prefetch_start();
+    /// Start streaming DATA from @p start_sample on a background thread
+    /// before the first read_samples() call.
+    void prefetch_start(std::uint64_t start_sample = 0);
 
     /// Free the staging buffers, for example once a stream has moved past
     /// this file. A later read allocates them again.
@@ -445,6 +468,35 @@ public:
     static std::uint64_t read_samples(std::uint64_t count,
                                       std::span<std::uint16_t> dest);
     std::uint64_t read_bytes(std::uint64_t nbytes, std::span<std::byte> dest);
+
+    /**
+     * @brief Read every stored polarisation product, unpacked as dspsr does.
+     *
+     * Fills @p dest with `count * NPOL * NCHAN` floats ordered
+     * `[time][pol][chan]`. Supports 1-, 2-, 4-, 8-, and 16-bit DATA:
+     * - 1-, 4-, 8-bit: unsigned values (`SIGNINT` ignored), MSB-first for
+     *   sub-byte packing; `fma(float(raw) - ZERO_OFF, DAT_SCL, DAT_OFFS)` with
+     *   DecodeOptions::scloffs, or `float(raw)` without.
+     * - 2-bit: MSB-first fixed dspsr levels `{-2, -0.5, +0.5, +2}` (`ZERO_OFF`
+     *   ignored); `fma(level, DAT_SCL, DAT_OFFS)` with scloffs.
+     * - 16-bit: signed `int16` (`ZERO_OFF` and `SIGNINT` ignored; big-endian
+     *   for FITS `I` columns, little-endian for raw `B` columns).
+     * DAT_WTS and DecodeOptions::product are ignored.
+     *
+     * @return Samples read, fewer than @p count at the end of the file.
+     * @throws ValidationError if @p dest is the wrong size.
+     */
+    std::uint64_t read_products(std::uint64_t count, std::span<float> dest);
+
+    /// Floats per sample from read_products(): NPOL * NCHAN.
+    [[nodiscard]] std::uint64_t product_values() const noexcept {
+        return m_npol * m_nchan;
+    }
+
+    /// Parsed primary and SUBINT headers, and the SUBINT column layout.
+    [[nodiscard]] const detail::ParsedTable& table() const noexcept {
+        return m_table;
+    }
 
     template <typename T>
         requires std::same_as<T, float> || std::same_as<T, std::uint8_t> ||
@@ -540,6 +592,12 @@ private:
     /// are read in one request and kept until another row is asked for.
     [[nodiscard]] std::span<const std::byte>
     meta_cell(std::uint64_t row, const detail::Column& column);
+
+    /// Unpack all products of @p count samples from @p cell (dspsr rule).
+    void decode_products(const std::byte* cell,
+                         std::uint64_t isamp,
+                         std::uint64_t count,
+                         std::span<float> dest) const;
 
     ::psrio::detail::ReadFile m_file;
     detail::ParsedTable m_table{};
@@ -1172,14 +1230,17 @@ inline void SearchFile::decode_i16(const std::byte* cell,
     const auto* base1 = base0 + (nchan * 2U);
     const bool calibrated = m_options.scloffs || m_options.weights;
     float* out            = dest.data();
+    const auto load_i16   = [&](const std::byte* ptr) {
+        return m_layout.little_endian_i16
+                   ? ::psrio::detail::load_little_endian<std::int16_t>(ptr)
+                   : detail::load_be<std::int16_t>(ptr);
+    };
     if (!calibrated) {
         for (std::size_t chan = 0; chan < nchan; ++chan) {
             // NOLINTNEXTLINE(misc-const-correctness): summed when Sum
-            auto value = static_cast<float>(
-                detail::load_be<std::int16_t>(base0 + (chan * 2U)));
+            auto value = static_cast<float>(load_i16(base0 + (chan * 2U)));
             if constexpr (Sum) {
-                value += static_cast<float>(
-                    detail::load_be<std::int16_t>(base1 + (chan * 2U)));
+                value += static_cast<float>(load_i16(base1 + (chan * 2U)));
             }
             out[chan] = value;
         }
@@ -1191,13 +1252,12 @@ inline void SearchFile::decode_i16(const std::byte* cell,
     const float* off1 = off0 + nchan;
     const float* wts  = m_weights.data();
     for (std::size_t chan = 0; chan < nchan; ++chan) {
-        const auto first = static_cast<float>(
-            detail::load_be<std::int16_t>(base0 + (chan * 2U)));
+        const auto first = static_cast<float>(load_i16(base0 + (chan * 2U)));
         // NOLINTNEXTLINE(misc-const-correctness): summed when Sum
         float value = (first * scl0[chan]) + off0[chan];
         if constexpr (Sum) {
-            const auto second = static_cast<float>(
-                detail::load_be<std::int16_t>(base1 + (chan * 2U)));
+            const auto second =
+                static_cast<float>(load_i16(base1 + (chan * 2U)));
             value += (second * scl1[chan]) + off1[chan];
         }
         out[chan] = value * wts[chan];
@@ -1337,7 +1397,9 @@ inline SearchFile::Staged SearchFile::stage(std::uint64_t isub,
     }
     // Other layouts interleave time with the other axes: read the row.
     m_stage.resize(static_cast<std::size_t>(range.nbytes));
-    if (m_ahead != nullptr && !m_ahead->covers(range.offset, range.nbytes)) {
+    if (m_ahead != nullptr &&
+        (!m_ahead->covers(range.offset, range.nbytes) ||
+         (range.offset - m_ahead->position()) > m_ahead->window_bytes())) {
         m_ahead.reset();
     }
     // Time-major rows stored in the table stream through m_ahead.
@@ -1369,13 +1431,23 @@ inline void SearchFile::start_read_ahead(std::uint64_t offset) {
         m_read_ahead_blocks);
 }
 
-inline void SearchFile::prefetch_start() {
-    if (!m_prefetch || !m_layout.fast || m_data.heap || m_ahead != nullptr ||
-        m_table.nrows == 0U) {
+inline void SearchFile::prefetch_start(std::uint64_t start_sample) {
+    if (!m_prefetch || !m_layout.fast || m_data.heap || m_table.nrows == 0U) {
         return;
     }
-    const auto first = data_range(0U);
-    start_read_ahead(first.offset);
+    const auto isub = std::min(start_sample / m_nsblk, m_table.nrows - 1U);
+    const auto isamp =
+        start_sample / m_nsblk < m_table.nrows ? start_sample % m_nsblk : 0U;
+    const auto stride = m_data_bytes / m_nsblk;
+    const auto offset = data_range(isub).offset + (isamp * stride);
+    if (m_ahead != nullptr) {
+        if (m_ahead->covers(offset, 0U) &&
+            (offset - m_ahead->position()) <= m_ahead->window_bytes()) {
+            return;
+        }
+        m_ahead.reset();
+    }
+    start_read_ahead(offset);
 }
 
 inline void SearchFile::set_prefetch(bool enable) {
@@ -1519,6 +1591,188 @@ inline std::uint64_t SearchFile::read_samples(std::uint64_t count,
         reverse_unpacked_channels(
             dest.first(static_cast<std::size_t>(to_read * m_nchan)), to_read,
             m_nchan, 1U);
+    }
+    m_sample += to_read;
+    return to_read;
+}
+
+inline void SearchFile::decode_products(const std::byte* cell,
+                                        std::uint64_t isamp,
+                                        std::uint64_t count,
+                                        std::span<float> dest) const {
+    const auto nchan      = static_cast<std::size_t>(m_nchan);
+    const auto npol       = static_cast<std::size_t>(m_npol);
+    const auto values     = nchan * npol;
+    const bool calibrated = m_options.scloffs;
+    const float zero      = m_zero;
+    const float* scl      = m_scales.data();
+    const float* off      = m_offsets.data();
+
+    if (m_input_nbits < 8) {
+        const auto spb        = static_cast<unsigned>(8 / m_input_nbits);
+        const auto nbits      = static_cast<unsigned>(m_input_nbits);
+        const auto mask       = (1U << nbits) - 1U;
+        const auto stride     = static_cast<std::size_t>(m_layout.stride);
+        const bool time_major = m_layout.time_axis == 0 &&
+                                m_layout.pol_axis == 1 &&
+                                m_layout.chan_axis == 2;
+        for (std::uint64_t index = 0; index < count; ++index) {
+            float* out =
+                dest.data() + (static_cast<std::size_t>(index) * values);
+            const auto sample = isamp + index;
+            for (std::size_t pol = 0; pol < npol; ++pol) {
+                const auto pol_base = pol * nchan;
+                const auto* row_bytes =
+                    time_major
+                        ? cell + (((static_cast<std::size_t>(sample) * npol) +
+                                   pol) *
+                                  stride)
+                        : nullptr;
+                for (std::size_t byte_idx = 0; byte_idx < stride; ++byte_idx) {
+                    const auto byte = static_cast<unsigned>(
+                        time_major
+                            ? static_cast<std::uint8_t>(row_bytes[byte_idx])
+                            : packed_byte(cell, sample, static_cast<int>(pol),
+                                          static_cast<int>(byte_idx)));
+                    const auto chan0 = byte_idx * spb;
+                    for (unsigned field = 0; field < spb; ++field) {
+                        const auto shift = (spb - 1U - field) * nbits;
+                        const auto digit = (byte >> shift) & mask;
+                        const auto at    = pol_base + chan0 + field;
+                        if (m_input_nbits == 2) {
+                            const float level =
+                                detail::kTwoBit[static_cast<std::size_t>(
+                                    digit)];
+                            out[at] = calibrated
+                                          ? std::fma(level, scl[at], off[at])
+                                          : level;
+                        } else {
+                            const auto raw = static_cast<float>(digit);
+                            out[at] = calibrated ? std::fma(raw - zero, scl[at],
+                                                            off[at])
+                                                 : raw;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (m_input_nbits == 16) {
+        const auto load_i16 = [&](const std::byte* ptr) {
+            return static_cast<float>(
+                m_layout.little_endian_i16
+                    ? ::psrio::detail::load_little_endian<std::int16_t>(ptr)
+                    : detail::load_be<std::int16_t>(ptr));
+        };
+        for (std::uint64_t index = 0; index < count; ++index) {
+            float* out =
+                dest.data() + (static_cast<std::size_t>(index) * values);
+            if (m_layout.fast) {
+                const auto* base =
+                    cell +
+                    (static_cast<std::size_t>(isamp + index) * values * 2U);
+                for (std::size_t value = 0; value < values; ++value) {
+                    const float raw = load_i16(base + (value * 2U));
+                    out[value] = calibrated
+                                     ? std::fma(raw, scl[value], off[value])
+                                     : raw;
+                }
+                continue;
+            }
+            for (std::size_t pol = 0; pol < npol; ++pol) {
+                for (std::size_t chan = 0; chan < nchan; ++chan) {
+                    const auto linear =
+                        element_index(isamp + index, static_cast<int>(pol),
+                                      static_cast<int>(chan));
+                    const float raw = load_i16(cell + (linear * 2U));
+                    const auto at   = (pol * nchan) + chan;
+                    out[at] =
+                        calibrated ? std::fma(raw, scl[at], off[at]) : raw;
+                }
+            }
+        }
+        return;
+    }
+
+    // 8-bit: without --scloffs there is no calibration (load_calibration()
+    // leaves the scale arrays empty): scale 1, offset 0 and ZERO_OFF 0 make
+    // the value the raw byte, exactly as fma(raw - 0, 1, 0).
+    for (std::uint64_t index = 0; index < count; ++index) {
+        float* out = dest.data() + (static_cast<std::size_t>(index) * values);
+        if (!calibrated) {
+            for (std::size_t pol = 0; pol < npol; ++pol) {
+                for (std::size_t chan = 0; chan < nchan; ++chan) {
+                    const auto linear =
+                        m_layout.fast
+                            ? (static_cast<std::size_t>(isamp + index) *
+                               values) +
+                                  (pol * nchan) + chan
+                            : element_index(isamp + index,
+                                            static_cast<int>(pol),
+                                            static_cast<int>(chan));
+                    out[(pol * nchan) + chan] = static_cast<float>(
+                        static_cast<std::uint8_t>(cell[linear]));
+                }
+            }
+            continue;
+        }
+        if (m_layout.fast) {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+            const auto* raw = reinterpret_cast<const std::uint8_t*>(
+                cell + ((isamp + index) * values));
+            PSRIO_OMP(omp simd)
+            for (std::size_t value = 0; value < values; ++value) {
+                out[value] = std::fma(static_cast<float>(raw[value]) - zero,
+                                      scl[value], off[value]);
+            }
+            continue;
+        }
+        for (std::size_t pol = 0; pol < npol; ++pol) {
+            for (std::size_t chan = 0; chan < nchan; ++chan) {
+                const auto linear =
+                    element_index(isamp + index, static_cast<int>(pol),
+                                  static_cast<int>(chan));
+                const auto raw = static_cast<std::uint8_t>(cell[linear]);
+                const auto at  = (pol * nchan) + chan;
+                out[at] =
+                    std::fma(static_cast<float>(raw) - zero, scl[at], off[at]);
+            }
+        }
+    }
+}
+
+inline std::uint64_t SearchFile::read_products(std::uint64_t count,
+                                               std::span<float> dest) {
+    const auto per_sample = product_values();
+    if (count > 0U &&
+        per_sample > (std::numeric_limits<std::uint64_t>::max() / count)) {
+        throw ValidationError("psrio: requested sample block is too large");
+    }
+    if (dest.size() != static_cast<std::size_t>(count * per_sample)) {
+        throw ValidationError(fmt::format(
+            "psrio: destination has {} values but the request needs {}",
+            dest.size(), count * per_sample));
+    }
+    if (m_sample > m_nsamples) {
+        throw ValidationError(
+            "psrio: reader cursor is past the readable samples");
+    }
+    const auto to_read  = std::min(count, m_nsamples - m_sample);
+    std::uint64_t index = 0;
+    while (index < to_read) {
+        const auto global = m_sample + index;
+        const auto isub   = global / m_nsblk;
+        const auto isamp  = global % m_nsblk;
+        load_calibration(isub);
+        const auto staged = stage(isub, isamp);
+        const auto run    = std::min(to_read - index, staged.last - isamp);
+        decode_products(
+            staged.cell, isamp - staged.first, run,
+            dest.subspan(static_cast<std::size_t>(index * per_sample),
+                         static_cast<std::size_t>(run * per_sample)));
+        index += run;
     }
     m_sample += to_read;
     return to_read;
