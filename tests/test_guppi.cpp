@@ -211,6 +211,23 @@ TEST_CASE("DIRECTIO padding reaches the next 512-byte boundary", "[guppi]") {
     CHECK(aligned_header.parse(aligned) == 2560U);
 }
 
+TEST_CASE("Quoted numeric cards read as numbers", "[guppi]") {
+    // Breakthrough Listen headers quote some numbers, e.g. DIRECTIO.
+    std::vector<std::byte> bytes;
+    append_record(bytes, "DIRECTIO= '1       '");
+    append_record(bytes, "SCALE0  = '1.0     '");
+    append_record(bytes, "SRC_NAME= 'J0613-0200'");
+    append_record(bytes, "END");
+    bytes.resize(1024, std::byte{0xA5});
+    GuppiHeader header;
+    CHECK(header.parse(bytes) == 512U);
+    CHECK(header.int_or("DIRECTIO", 0) == 1);
+    CHECK(header.real_or("SCALE0", 0.0) == 1.0);
+    CHECK(header.real_or("DIRECTIO", 0.0) == 1.0);
+    CHECK_THROWS_AS(header.int_or("SCALE0", 0), psrio::FormatError);
+    CHECK_THROWS_AS(header.real_or("SRC_NAME", 0.0), psrio::FormatError);
+}
+
 TEST_CASE("unpack_complex reads little-endian real and imaginary pairs",
           "[guppi]") {
     const std::array<std::byte, 4> packed_i8{

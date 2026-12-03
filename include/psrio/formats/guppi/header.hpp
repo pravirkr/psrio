@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <complex>
 #include <concepts>
@@ -21,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -109,6 +111,11 @@ public:
             }
             return static_cast<std::int64_t>(value);
         }
+        // Some recorders quote numbers, e.g. `DIRECTIO= '1       '`.
+        std::int64_t parsed = 0;
+        if (parse_quoted(std::get<std::string>(it->second), parsed)) {
+            return parsed;
+        }
         throw FormatError(
             fmt::format("psrio: GUPPI key {} does not hold the requested type",
                         upper(key)));
@@ -124,6 +131,10 @@ public:
         }
         if (std::holds_alternative<std::int64_t>(it->second)) {
             return static_cast<double>(std::get<std::int64_t>(it->second));
+        }
+        double parsed = 0.0;
+        if (parse_quoted(std::get<std::string>(it->second), parsed)) {
+            return parsed;
         }
         throw FormatError(
             fmt::format("psrio: GUPPI key {} does not hold the requested type",
@@ -175,7 +186,7 @@ public:
             throw FormatError(
                 "psrio: GUPPI header exceeded 2560 records without END");
         }
-        if (has_key("DIRECTIO") && get<std::int64_t>("DIRECTIO") != 0) {
+        if (int_or("DIRECTIO", std::int64_t{0}) != 0) {
             const auto remainder = pos % kDirectioAlignBytes;
             const auto padding   = remainder == 0U
                                        ? std::uint64_t{0}
@@ -371,6 +382,17 @@ private:
         }
         const auto last = text.find_last_not_of(" \t");
         return std::string{text.substr(first, last - first + 1)};
+    }
+
+    /// A whole string (already unquoted and trimmed) read as a number.
+    template <typename T>
+    static bool parse_quoted(const std::string& text, T& out) {
+        if (text.empty()) {
+            return false;
+        }
+        const auto* end   = text.c_str() + text.size();
+        const auto result = std::from_chars(text.c_str(), end, out);
+        return result.ec == std::errc{} && result.ptr == end;
     }
 
     void add_keyword(const std::string& key, std::string value) {

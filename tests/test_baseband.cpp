@@ -7,6 +7,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <complex>
@@ -1097,4 +1098,182 @@ TEST_CASE("GuppiReader rejects absurdly large PKTIDX jumps",
         gap.path(),
     };
     CHECK_THROWS_AS(GuppiReader(paths), psrio::FormatError);
+}
+
+namespace {
+
+// Two dual-pol 8-bit complex channels: 4 bytes per channel and sample.
+constexpr std::uint64_t kSlot = 4;
+
+std::vector<std::byte> counting_bytes(std::size_t count, int first) {
+    std::vector<std::byte> out(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        out[index] = static_cast<std::byte>(first + static_cast<int>(index));
+    }
+    return out;
+}
+
+// `packed` holds `got` samples per channel (FTPRI). The group read laid out
+// for `nsamps` must hold the same bytes per channel and zeros after them.
+void check_spread(std::span<const std::byte> group,
+                  std::span<const std::byte> packed,
+                  std::uint64_t nchan,
+                  std::uint64_t got,
+                  std::uint64_t nsamps) {
+    REQUIRE(group.size() == nchan * nsamps * kSlot);
+    for (std::uint64_t channel = 0; channel < nchan; ++channel) {
+        for (std::uint64_t index = 0; index < nsamps * kSlot; ++index) {
+            const auto value = group[(channel * nsamps * kSlot) + index];
+            if (index < got * kSlot) {
+                CHECK(value == packed[(channel * got * kSlot) + index]);
+            } else {
+                CHECK(value == std::byte{0});
+            }
+        }
+    }
+}
+
+std::array<std::string_view, 8> dual_pol_cards(std::string_view obsfreq,
+                                               std::string_view chan_bw) {
+    return {"OBSNCHAN= 2", "NPOL    = 2", "NBITS   = 8",      "BLOCSIZE= 24",
+            obsfreq,       chan_bw,       "TBIN    = 1.0e-6", "PKTIDX  = 0"};
+}
+
+} // namespace
+
+TEST_CASE("read_groups keeps the nsamps channel stride on a short read",
+          "[baseband][groups]") {
+    // 3 samples are left; 4 are asked for in FTPRI order.
+    const psrio::VoltageRead how{.order = psrio::VoltageOrder::kFreqMajor,
+                                 .frequency_ascending = false};
+
+    SECTION("GUPPI") {
+        const auto payload = counting_bytes(24, 1);
+        const TempFile file(guppi_block(
+            dual_pol_cards("OBSFREQ = 1000.0", "CHAN_BW = 1.0"), payload));
+        GuppiReader reader(file.path());
+        CHECK(reader.native_block_nsamps() == 3U);
+        CHECK(reader.group_nchans(how) == std::vector<std::uint64_t>{2});
+
+        std::vector<std::byte> group(32, std::byte{0xFF});
+        std::array<std::span<std::byte>, 1> spans{group};
+        REQUIRE(reader.read_groups(4, how, spans) == 3U);
+        check_spread(group, payload, 2, 3, 4);
+
+        // A buffer sized for the samples left, not for nsamps, is refused
+        // rather than written past its end.
+        reader.rewind();
+        std::vector<std::byte> small(24);
+        std::array<std::span<std::byte>, 1> small_spans{small};
+        CHECK_THROWS_AS(reader.read_groups(4, how, small_spans),
+                        psrio::ValidationError);
+        CHECK(reader.tell() == 0U);
+
+        // At the end, the whole buffer is zeroed.
+        reader.seek(3);
+        std::ranges::fill(group, std::byte{0xFF});
+        CHECK(reader.read_groups(4, how, spans) == 0U);
+        CHECK(std::ranges::all_of(
+            group, [](std::byte b) { return b == std::byte{0}; }));
+    }
+
+    SECTION("Memory") {
+        auto header          = complex_header(2, 8);
+        header.npol          = 2;
+        const auto canonical = counting_bytes(24, 1);
+        MemoryBaseband reference(header, canonical);
+        std::vector<std::byte> packed(24);
+        REQUIRE(reference.read_voltages(3, how, packed) == 3U);
+
+        MemoryBaseband reader(header, canonical);
+        CHECK(reader.native_block_nsamps() == 0U);
+        // A larger buffer is accepted; only the first nsamps * stride bytes
+        // are written.
+        std::vector<std::byte> group(40, std::byte{0xFF});
+        std::array<std::span<std::byte>, 1> spans{group};
+        REQUIRE(reader.read_groups(4, how, spans) == 3U);
+        check_spread(std::span<const std::byte>(group).first(32), packed, 2, 3,
+                     4);
+        CHECK(group[32] == std::byte{0xFF});
+    }
+
+    SECTION("DADA") {
+        const std::array<std::string_view, 5> lines = {
+            "NBIT 8", "NDIM 2", "NPOL 2", "NCHAN 2", "TSAMP 1.0",
+        };
+        const auto payload = counting_bytes(24, 1);
+        const TempFile file(make_dada(lines, payload));
+        DadaReader reference(file.path());
+        std::vector<std::byte> packed(24);
+        REQUIRE(reference.read_voltages(3, how, packed) == 3U);
+
+        DadaReader reader(file.path());
+        CHECK(reader.native_block_nsamps() == 0U);
+        std::vector<std::byte> group(32, std::byte{0xFF});
+        std::array<std::span<std::byte>, 1> spans{group};
+        REQUIRE(reader.read_groups(4, how, spans) == 3U);
+        check_spread(group, packed, 2, 3, 4);
+    }
+}
+
+TEST_CASE("FrequencyStitch reads groups in recorded or ascending order",
+          "[baseband][groups][guppi]") {
+    // Descending bands: high band 1004 MHz, low band 1000 MHz, 2 channels
+    // each, 3 samples. Channel c of a band is payload bytes [12c, 12c + 12).
+    const auto low  = counting_bytes(24, 1);
+    const auto high = counting_bytes(24, 101);
+    const TempFile low_file(
+        guppi_block(dual_pol_cards("OBSFREQ = 1000.0", "CHAN_BW = -1.0"), low));
+    const TempFile high_file(guppi_block(
+        dual_pol_cards("OBSFREQ = 1004.0", "CHAN_BW = -1.0"), high));
+    const std::array<std::filesystem::path, 2> paths = {low_file.path(),
+                                                        high_file.path()};
+    auto stitched                                    = GuppiReader::open(paths);
+    CHECK(stitched.native_block_nsamps() == 3U);
+
+    const auto reversed = [](std::span<const std::byte> band) {
+        std::vector<std::byte> out(band.begin() + 12, band.end());
+        out.insert(out.end(), band.begin(), band.begin() + 12);
+        return out;
+    };
+
+    SECTION("recorded order needs no reordering") {
+        const psrio::VoltageRead native{.frequency_ascending = false};
+        CHECK(stitched.group_nchans(native) ==
+              std::vector<std::uint64_t>{2, 2});
+        const auto groups = stitched.read_groups(3, native);
+        REQUIRE(groups.size() == 2U);
+        CHECK(groups[0] == high);
+        CHECK(groups[1] == low);
+    }
+
+    SECTION("ascending order reverses bands and channels") {
+        const auto groups = stitched.read_groups(3);
+        REQUIRE(groups.size() == 2U);
+        CHECK(groups[0] == reversed(low));
+        CHECK(groups[1] == reversed(high));
+    }
+
+    SECTION("a short read keeps the nsamps stride in every group") {
+        const psrio::VoltageRead native{.frequency_ascending = false};
+        stitched.seek(1);
+        std::vector<std::byte> group0(32, std::byte{0xFF});
+        std::vector<std::byte> group1(32, std::byte{0xFF});
+        std::array<std::span<std::byte>, 2> spans{group0, group1};
+        REQUIRE(stitched.read_groups(4, native, spans) == 2U);
+        CHECK(stitched.tell() == 3U);
+
+        // Samples 1 and 2 of each channel.
+        const auto tail = [](std::span<const std::byte> band) {
+            std::vector<std::byte> out;
+            for (std::size_t channel = 0; channel < 2; ++channel) {
+                const auto from = band.begin() + static_cast<std::ptrdiff_t>(
+                                                     (channel * 12) + 4);
+                out.insert(out.end(), from, from + 8);
+            }
+            return out;
+        };
+        check_spread(group0, tail(high), 2, 2, 4);
+        check_spread(group1, tail(low), 2, 2, 4);
+    }
 }

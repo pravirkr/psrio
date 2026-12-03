@@ -435,8 +435,7 @@ public:
         if (take_total == 0U) {
             return 0U;
         }
-        if (how.order != VoltageOrder::kFreqMajor || !m_layout.channel_major ||
-            m_header.nchan == 0U || m_stride % m_header.nchan != 0U) {
+        if (how.order != VoltageOrder::kFreqMajor || !channel_major_copy()) {
             const auto needed = static_cast<std::size_t>(take_total * m_stride);
             if (m_scratch_bytes.size() < needed) {
                 m_scratch_bytes.resize(needed);
@@ -450,149 +449,56 @@ public:
                 how.order == VoltageOrder::kFreqMajor, dest);
             return got;
         }
-        const bool reverse_channels =
-            how.frequency_ascending && (m_header.foff < 0.0);
-        const auto pol_dim_bytes =
-            static_cast<std::size_t>(m_stride / m_header.nchan);
-        std::uint64_t done = 0;
-        while (done < nsamps) {
-            const auto left = available();
-            if (left == 0U) {
-                break;
-            }
-            const auto& block = find_block(m_sample);
-            const auto into   = m_sample - block.first;
-            const auto room   = block.valid - into;
-            const auto take   = std::min(nsamps - done, room);
-
-            if (block.is_gap) {
-                for (std::uint64_t c = 0; c < m_header.nchan; ++c) {
-                    const auto dest_c =
-                        reverse_channels ? (m_header.nchan - 1U - c) : c;
-                    auto* dst_c = dest.data() + static_cast<std::size_t>(
-                                                    ((dest_c * nsamps) + done) *
-                                                    pol_dim_bytes);
-                    std::memset(dst_c, 0,
-                                static_cast<std::size_t>(take * pol_dim_bytes));
-                }
-            } else {
-                const auto native =
-                    m_files[block.file_index].mapped.bytes().subspan(
-                        static_cast<std::size_t>(block.payload),
-                        static_cast<std::size_t>(block.payload_bytes));
-                for (std::uint64_t c = 0; c < m_header.nchan; ++c) {
-                    const auto dest_c =
-                        reverse_channels ? (m_header.nchan - 1U - c) : c;
-                    const auto* src_c =
-                        native.data() +
-                        static_cast<std::size_t>(
-                            ((c * block.native_ntime) + into) * pol_dim_bytes);
-                    auto* dst_c = dest.data() + static_cast<std::size_t>(
-                                                    ((dest_c * nsamps) + done) *
-                                                    pol_dim_bytes);
-                    std::memcpy(dst_c, src_c,
-                                static_cast<std::size_t>(take * pol_dim_bytes));
-                    if (m_layout.offset_binary) {
-                        detail::apply_offset_binary(std::span<std::byte>(
-                            dst_c,
-                            static_cast<std::size_t>(take * pol_dim_bytes)));
-                    }
-                }
-            }
-            m_sample += take;
-            done += take;
-        }
-        return done;
+        return read_channel_major(
+            nsamps, how.frequency_ascending && (m_header.foff < 0.0), dest);
     }
 
     [[nodiscard]] static std::size_t num_groups() noexcept { return 1; }
 
+    [[nodiscard]] std::vector<std::uint64_t>
+    group_nchans(VoltageRead /*how*/ = {}) const {
+        return {m_header.nchan};
+    }
+
+    /// Valid (overlap-free) samples in one recorded block.
+    [[nodiscard]] std::uint64_t native_block_nsamps() const noexcept {
+        return m_blocks.empty() ? 0U : m_blocks.front().valid;
+    }
+
     std::uint64_t read_groups(std::uint64_t nsamps,
+                              VoltageRead how,
                               std::span<std::span<std::byte>> dest_groups) {
         if (dest_groups.size() != 1U) {
             throw ValidationError(
                 "psrio: dest_groups size must match num_groups()");
         }
-        const auto take_total = std::min(nsamps, available());
-        if (take_total == 0U) {
-            return 0U;
+        const auto dest = detail::group_dest(dest_groups[0], nsamps, m_stride);
+        const bool freq_major = how.order == VoltageOrder::kFreqMajor;
+        std::uint64_t got     = 0;
+        if (freq_major && channel_major_copy()) {
+            got = read_channel_major(
+                nsamps, how.frequency_ascending && (m_header.foff < 0.0), dest);
+        } else {
+            got = read_voltages(nsamps, how, dest);
         }
-        const auto needed = static_cast<std::size_t>(take_total * m_stride);
-        if (dest_groups[0].size() < needed) {
-            throw ValidationError("psrio: dest_groups buffer is too small");
-        }
-        if (!m_layout.channel_major || m_header.nchan == 0U ||
-            m_stride % m_header.nchan != 0U) {
-            return read_voltages(nsamps,
-                                 VoltageRead{
-                                     .order = VoltageOrder::kFreqMajor,
-                                     .frequency_ascending = true,
-                                 },
-                                 dest_groups[0]);
-        }
-        const bool reverse_channels = (m_header.foff < 0.0);
-        const auto pol_dim_bytes =
-            static_cast<std::size_t>(m_stride / m_header.nchan);
-        std::uint64_t done = 0;
-        while (done < nsamps) {
-            const auto left = available();
-            if (left == 0U) {
-                break;
-            }
-            const auto& block = find_block(m_sample);
-            const auto into   = m_sample - block.first;
-            const auto room   = block.valid - into;
-            const auto take   = std::min(nsamps - done, room);
+        detail::zero_voltage_tail(
+            dest, m_header.nchan, nsamps, got,
+            m_header.nchan == 0U ? 0U : m_stride / m_header.nchan, freq_major);
+        return got;
+    }
 
-            if (block.is_gap) {
-                for (std::uint64_t c = 0; c < m_header.nchan; ++c) {
-                    const auto dest_c =
-                        reverse_channels ? (m_header.nchan - 1U - c) : c;
-                    auto* dst_c =
-                        dest_groups[0].data() +
-                        static_cast<std::size_t>(((dest_c * nsamps) + done) *
-                                                 pol_dim_bytes);
-                    std::memset(dst_c, 0,
-                                static_cast<std::size_t>(take * pol_dim_bytes));
-                }
-            } else {
-                const auto native =
-                    m_files[block.file_index].mapped.bytes().subspan(
-                        static_cast<std::size_t>(block.payload),
-                        static_cast<std::size_t>(block.payload_bytes));
-                for (std::uint64_t c = 0; c < m_header.nchan; ++c) {
-                    const auto dest_c =
-                        reverse_channels ? (m_header.nchan - 1U - c) : c;
-                    const auto* src_c =
-                        native.data() +
-                        static_cast<std::size_t>(
-                            ((c * block.native_ntime) + into) * pol_dim_bytes);
-                    auto* dst_c =
-                        dest_groups[0].data() +
-                        static_cast<std::size_t>(((dest_c * nsamps) + done) *
-                                                 pol_dim_bytes);
-                    std::memcpy(dst_c, src_c,
-                                static_cast<std::size_t>(take * pol_dim_bytes));
-                    if (m_layout.offset_binary) {
-                        detail::apply_offset_binary(std::span<std::byte>(
-                            dst_c,
-                            static_cast<std::size_t>(take * pol_dim_bytes)));
-                    }
-                }
-            }
-            m_sample += take;
-            done += take;
-        }
-        return done;
+    std::uint64_t read_groups(std::uint64_t nsamps,
+                              std::span<std::span<std::byte>> dest_groups) {
+        return read_groups(nsamps, VoltageRead{}, dest_groups);
     }
 
     [[nodiscard]] std::vector<std::vector<std::byte>>
-    read_groups(std::uint64_t nsamps) {
+    read_groups(std::uint64_t nsamps, VoltageRead how = {}) {
         std::vector<std::vector<std::byte>> buffers(1);
         buffers[0].resize(static_cast<std::size_t>(nsamps * m_stride));
         std::array<std::span<std::byte>, 1> group_array{buffers[0]};
         const std::span<std::span<std::byte>> spans(group_array.data(), 1);
-        read_groups(nsamps, spans);
+        read_groups(nsamps, how, spans);
         return buffers;
     }
 
@@ -645,6 +551,69 @@ public:
     }
 
 private:
+    /// Copies channel-major blocks into an `FTPRI` destination holding
+    /// `nsamps` samples per channel, optionally reversing the channels.
+    std::uint64_t read_channel_major(std::uint64_t nsamps,
+                                     bool reverse_channels,
+                                     std::span<std::byte> dest) {
+        const auto pol_dim_bytes =
+            static_cast<std::size_t>(m_stride / m_header.nchan);
+        std::uint64_t done = 0;
+        while (done < nsamps) {
+            const auto left = available();
+            if (left == 0U) {
+                break;
+            }
+            const auto& block = find_block(m_sample);
+            const auto into   = m_sample - block.first;
+            const auto room   = block.valid - into;
+            const auto take   = std::min(nsamps - done, room);
+
+            if (block.is_gap) {
+                for (std::uint64_t c = 0; c < m_header.nchan; ++c) {
+                    const auto dest_c =
+                        reverse_channels ? (m_header.nchan - 1U - c) : c;
+                    auto* dst_c = dest.data() + static_cast<std::size_t>(
+                                                    ((dest_c * nsamps) + done) *
+                                                    pol_dim_bytes);
+                    std::memset(dst_c, 0,
+                                static_cast<std::size_t>(take * pol_dim_bytes));
+                }
+            } else {
+                const auto native =
+                    m_files[block.file_index].mapped.bytes().subspan(
+                        static_cast<std::size_t>(block.payload),
+                        static_cast<std::size_t>(block.payload_bytes));
+                for (std::uint64_t c = 0; c < m_header.nchan; ++c) {
+                    const auto dest_c =
+                        reverse_channels ? (m_header.nchan - 1U - c) : c;
+                    const auto* src_c =
+                        native.data() +
+                        static_cast<std::size_t>(
+                            ((c * block.native_ntime) + into) * pol_dim_bytes);
+                    auto* dst_c = dest.data() + static_cast<std::size_t>(
+                                                    ((dest_c * nsamps) + done) *
+                                                    pol_dim_bytes);
+                    std::memcpy(dst_c, src_c,
+                                static_cast<std::size_t>(take * pol_dim_bytes));
+                    if (m_layout.offset_binary) {
+                        detail::apply_offset_binary(std::span<std::byte>(
+                            dst_c,
+                            static_cast<std::size_t>(take * pol_dim_bytes)));
+                    }
+                }
+            }
+            m_sample += take;
+            done += take;
+        }
+        return done;
+    }
+
+    [[nodiscard]] bool channel_major_copy() const noexcept {
+        return m_layout.channel_major && m_header.nchan != 0U &&
+               m_stride % m_header.nchan == 0U;
+    }
+
     struct StoredFile {
         detail::MappedFile mapped;
     };
