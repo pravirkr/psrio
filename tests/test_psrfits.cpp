@@ -670,6 +670,85 @@ TEST_CASE("SearchFile reads the same samples with and without read-ahead",
     CHECK(header->refdm == std::optional<double>(12.5));
 }
 
+TEST_CASE("SearchFile streams per-row calibration with the data",
+          "[psrfits][readahead]") {
+    // Every row has its own DAT_WTS, DAT_OFFS and DAT_SCL, so a stale or
+    // misplaced metadata row changes the decoded values.
+    Geometry geo;
+    geo.nchan = 8;
+    geo.npol  = 4;
+    geo.nsblk = 64;
+    geo.nsub  = 7;
+    std::vector<double> freqs;
+    freqs.reserve(static_cast<std::size_t>(geo.nchan));
+    for (int chan = 0; chan < geo.nchan; ++chan) {
+        freqs.push_back(100.0 + (0.5 * chan));
+    }
+    std::vector<std::byte> table;
+    for (int row = 0; row < geo.nsub; ++row) {
+        std::vector<float> weights(8);
+        std::vector<float> offsets(32);
+        std::vector<float> scales(32);
+        const auto shift = static_cast<std::size_t>(row);
+        for (std::size_t index = 0; index < weights.size(); ++index) {
+            const bool zapped = (index + shift) % 5U == 0U;
+            weights[index] =
+                zapped ? 0.0F : 0.5F + (0.125F * static_cast<float>(row));
+        }
+        for (std::size_t index = 0; index < scales.size(); ++index) {
+            const auto step = (shift * 3U) + (index % 7U);
+            offsets[index]  = static_cast<float>(row) -
+                              (0.25F * static_cast<float>(index % 4U));
+            scales[index]   = 1.0F + (0.0625F * static_cast<float>(step));
+        }
+        push_row_prefix(table, geo, freqs, weights, offsets, scales,
+                        geo.nsblk * geo.tbin,
+                        (row + 0.5) * geo.nsblk * geo.tbin);
+        for (int samp = 0; samp < geo.nsblk; ++samp) {
+            for (int pol = 0; pol < geo.npol; ++pol) {
+                for (int chan = 0; chan < geo.nchan; ++chan) {
+                    append_be(table, static_cast<std::uint8_t>(
+                                         ((row * 37) + (samp * 11) + (pol * 5) +
+                                          chan) %
+                                         253));
+                }
+            }
+        }
+    }
+    FitsFileBytes file;
+    primary_cards(file);
+    subint_header(file, geo, table.size() / static_cast<std::size_t>(geo.nsub));
+    file.raw(table);
+    file.pad_data();
+    const TempPath path("psrio-psrfits-meta-stream.sf");
+    file.write(path.path());
+
+    SearchFile direct(path.path());
+    direct.set_prefetch(false);
+    const auto total    = direct.nsamples();
+    const auto expected = direct.read_samples<float>(total);
+
+    for (const std::uint64_t piece :
+         {std::uint64_t{1}, std::uint64_t{64}, std::uint64_t{100}, total}) {
+        SearchFile streamed(path.path());
+        std::vector<float> got;
+        while (got.size() < expected.size()) {
+            const auto part = streamed.read_samples<float>(piece);
+            REQUIRE_FALSE(part.empty());
+            got.insert(got.end(), part.begin(), part.end());
+        }
+        CHECK(got == expected);
+    }
+
+    // A forward seek into a later row, then reading on across rows.
+    SearchFile streamed(path.path());
+    streamed.seek(130);
+    const auto rest    = streamed.read_samples<float>(total - 130U);
+    const auto skipped = static_cast<std::ptrdiff_t>(130U * 8U);
+    CHECK(rest ==
+          std::vector<float>(expected.begin() + skipped, expected.end()));
+}
+
 TEST_CASE("SearchFile decode options select products and calibration",
           "[psrfits][decode]") {
     using psrio::formats::psrfits::DecodeOptions;

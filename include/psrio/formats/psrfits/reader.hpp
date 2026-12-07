@@ -593,6 +593,11 @@ private:
     [[nodiscard]] std::span<const std::byte>
     meta_cell(std::uint64_t row, const detail::Column& column);
 
+    /// True when the metadata of @p row, at file offset @p start, can come
+    /// from the read-ahead stream instead of a separate read.
+    [[nodiscard]] bool meta_streams(std::uint64_t row,
+                                    std::uint64_t start) const noexcept;
+
     /// Unpack all products of @p count samples from @p cell (dspsr rule).
     void decode_products(const std::byte* cell,
                          std::uint64_t isamp,
@@ -938,12 +943,30 @@ SearchFile::meta_cell(std::uint64_t row, const detail::Column& column) {
             detail::checked_mul(row, m_table.row_bytes, "SUBINT row") +
             m_meta_first;
         m_meta.resize(static_cast<std::size_t>(m_meta_bytes));
-        m_file.read_at(start, m_meta);
+        if (meta_streams(row, start)) {
+            m_ahead->read(start, m_meta);
+        } else {
+            m_file.read_at(start, m_meta);
+        }
         m_meta_row = row;
     }
     return std::span<const std::byte>(m_meta).subspan(
         static_cast<std::size_t>(column.offset - m_meta_first),
         static_cast<std::size_t>(column.nbytes));
+}
+
+// A forward stream that has staged a row's DATA to its end next holds the
+// following row, so that row's metadata is served from the stream. Separate
+// reads would fetch the same bytes again, one storage round trip per row,
+// which on network file systems dominates the read time. Only columns stored
+// after DATA are skipped, so no DATA the reader still needs is dropped.
+inline bool SearchFile::meta_streams(std::uint64_t row,
+                                     std::uint64_t start) const noexcept {
+    return m_ahead != nullptr &&
+           m_stage_row != std::numeric_limits<std::uint64_t>::max() &&
+           row == m_stage_row + 1U && m_stage_last == m_nsblk &&
+           m_meta_first + m_meta_bytes <= m_data.offset &&
+           m_ahead->covers(start, m_meta_bytes);
 }
 
 inline void SearchFile::load_timing() {

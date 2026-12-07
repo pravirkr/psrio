@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+- **PSRFITS I/O**: during forward reads, `SearchFile` takes each row's `DAT_WTS`/`DAT_OFFS`/`DAT_SCL` from the read-ahead stream instead of a separate read per row. On a file system without client-side caching (BeeGFS here), every row had cost a storage round trip (3–8 ms) and read those bytes twice. Effelsberg EDD 8-bit 4-pol calibrated reads with 8-bit digifil requantisation go from 0.61–0.63 to 0.93–0.95 GB/s with four cores and from 0.58–0.61 to 0.70–0.76 GB/s on one core (cold, 30 GB per run). Output is byte-identical.
+
 ## [0.7.0] - 2026-12-03
 
 - **CLI**: `cutout` writes one burst-centred PSRCHIVE fold-mode archive from search-mode PSRFITS, replacing `dspsr -s -c T -T T -b -D [-K] -scloffs`. Stored data and headers match dspsr byte for byte on Parkes UWL, with and without `-K`. Reads 1, 2, 4, 8, and 16-bit data, stitches frequency sub-bands into one archive, and adds `--cont` and `--max-memory`.
