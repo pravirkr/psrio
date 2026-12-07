@@ -379,8 +379,10 @@ public:
     }
 
     /// True when the stream stores time-major 8 or 16-bit DATA with a
-    /// matching raw layout across every file opened so far, so read_raw()
-    /// applies. For lazy streams each later file is checked when opened.
+    /// matching raw layout across every file checked so far, so read_raw()
+    /// applies. Eager streams check every file at open; lazy streams check
+    /// each later file when read_raw() reaches it, and a mismatch there turns
+    /// this false.
     [[nodiscard]] bool raw_supported() const noexcept {
         return m_raw_supported;
     }
@@ -876,6 +878,9 @@ inline std::uint64_t SearchStream::read_raw(std::uint64_t count,
                          std::span<std::byte> piece) {
                 if (!reader.raw_supported() ||
                     reader.raw_layout() != m_raw_layout) {
+                    // Latch the mismatch, as an eager stream does at open.
+                    m_raw_supported       = false;
+                    m_raw_layout_mismatch = true;
                     throw FormatError(
                         "psrio: raw sample layout (ZERO_OFF, SIGNINT, TDIM or "
                         "products) differs between files");

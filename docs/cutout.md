@@ -70,9 +70,9 @@ psrio [GLOBAL OPTIONS] cutout [OPTIONS] inputs...
 | `-b, --nbin UINT` | *(required)* | Number of phase bins in the output profile. |
 | `-K, --dedisperse` | off | Remove inter-channel dispersion delays by integer-sample shifting (`dspsr -K`, referenced to `OBSFREQ`). Requires `-T`. |
 | `--scloffs` | off | Apply `DAT_SCL`, `DAT_OFFS`, and `ZERO_OFF` when unpacking (`dspsr -scloffs`). Always honoured (warns for `GUPPI`/`PUPPI`/`VEGAS`/`COBALT`, where `dspsr` ignores `-scloffs`). |
-| `--toa MJD` | — | Burst arrival MJD at `--toa-freq`; places the burst at phase `0.5` (bin `nbin / 2`). Mutually exclusive with `-S`. |
+| `--toa MJD` | — | Burst arrival MJD at `--toa-freq`; places the burst at phase `0.5` (bin `nbin / 2`). Give exactly one of `--toa` or `-S`. |
 | `--toa-freq SPEC` | `top` | Reference frequency of `--toa`: `top` (highest channel centre), `bottom` (lowest channel centre), `centre` (`OBSFREQ`), `inf`, or an explicit frequency in MHz (e.g. `2976.196289`). |
-| `-S, --start SEC` | — | Window start in seconds from the start of the observation (or common start for multi-band). Mutually exclusive with `--toa`. |
+| `-S, --start SEC` | — | Window start in seconds from the start of the observation (or common start for multi-band). Give exactly one of `--toa` or `-S`. |
 | `-T, --length SEC` | auto | Output archive duration in seconds, rounded up to whole samples per bin (`nsamples = ceil(T * rate / nbin) * nbin`). Required with `-K`; without `-K`, defaults to `2 × max_abs_delay × (1 + --margin)`. |
 | `--margin FLOAT` | `0.1` | Fractional margin added to the auto window length when `-T` and `-K` are omitted. |
 | `-O, --output PATH` | `<stem>_<MJD>.<ext>` | Output archive path. |

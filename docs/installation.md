@@ -12,7 +12,7 @@
   - An installed `psrio` package does not ship `fmt` (except when installed alongside the CLI) and looks it up with `find_package(fmt 12.1 CONFIG)`.
 - **Optional Dependencies:**
   - **FBH5 (`.h5`):** HDF5 (`-DPSRIO_WITH_HDF5=ON`, fetches HighFive 3.3.0 if needed)
-  - **PSRDADA ring reader:** `libpsrdada` + `dada_hdu.h` (`-DPSRIO_WITH_PSRDADA=ON`)
+  - **PSRDADA ring reader:** `libpsrdada` + `dada_hdu.h` (`-DPSRIO_WITH_PSRDADA=ON`; fetched from SourceForge when not installed, Linux only)
   - **CLI `dedisperse` command:** OpenMP, FFTW, and `dmt` (fetched automatically unless `-DPSRIO_CLI_WITH_DMT=OFF`)
 
 ---
@@ -30,7 +30,7 @@
 CPMAddPackage(
   NAME psrio
   GITHUB_REPOSITORY pravirkr/psrio
-  GIT_TAG v0.7.0  # Or a specific tag/branch/commit
+  GIT_TAG v0.7.5  # Or a specific tag/branch/commit
 )
 
 target_link_libraries(my_target PRIVATE psrio::psrio)
@@ -46,7 +46,7 @@ include(FetchContent)
 FetchContent_Declare(
   psrio
   GIT_REPOSITORY https://github.com/pravirkr/psrio.git
-  GIT_TAG v0.7.0  # Or a specific tag/branch/commit
+  GIT_TAG v0.7.5  # Or a specific tag/branch/commit
 )
 
 FetchContent_MakeAvailable(psrio)

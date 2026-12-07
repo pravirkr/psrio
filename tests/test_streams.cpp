@@ -496,6 +496,9 @@ TEST_CASE("SearchStream raw reads handle lazy mode and mismatched layouts",
         CHECK_THROWS_AS(stream.read_raw(3, raw, cal), psrio::FormatError);
         CHECK(cal.segments.empty());
         CHECK(stream.tell() == 1U);
+        // The mismatch latches, as on an eager stream.
+        CHECK_FALSE(stream.raw_supported());
+        CHECK_THROWS_AS(stream.read_raw(0, raw, cal), psrio::FormatError);
         // Fallback read_samples after rolled-back lazy error matches reference.
         SearchStream ref(paths);
         ref.seek(1);

@@ -2,12 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.7.5] - 2026-12-07
 
-- **PSRFITS raw reads**: `SearchFile::read_raw()` and `SearchStream::read_raw()` copy stored time-major 8 and 16-bit samples, undecoded, into a caller buffer (pinned memory works) and replace `RawCalibration` with each row's calibration. `RawLayout` describes the products, sign, endianness and `ZERO_OFF`. `decode_raw()` decodes such a block with the same per-sample code as `read_samples()` and serves as the CPU reference for decoders that run elsewhere, such as on a GPU. `SearchStream` caches `raw_supported()`/`raw_layout()` at open, validates every file up front on eager streams (and on open for lazy streams), and rolls back state on error. On one core a cold EDD read runs at the plain `pread` rate (1.06 GB/s, 14–16 s CPU per 30 GB). Other layouts report `raw_supported() == false`.
-- **PSRFITS I/O**: during forward reads, `SearchFile` takes each row's `DAT_WTS`/`DAT_OFFS`/`DAT_SCL` from the read-ahead stream instead of a separate read per row. On a file system without client-side caching (BeeGFS here), every row had cost a storage round trip (3–8 ms) and read those bytes twice. Effelsberg EDD 8-bit 4-pol calibrated reads with 8-bit digifil requantisation go from 0.61–0.63 to 0.93–0.95 GB/s with four cores and from 0.58–0.61 to 0.70–0.76 GB/s on one core (cold, 30 GB per run). Output is byte-identical. Also fixes `SearchFile::prefetch_start()` discarding read-ahead when a read resumes inside an already-staged row.
-- **BlockSource**: added `BlockSource::target<R>()` (const and non-const, mirroring `std::function::target`) so pipelines holding a type-erased `BlockSource` can access format-specific fast paths such as `SearchStream::read_raw()`.
-- **Docs**: added `docs/cutout.md` (burst cutout CLI guide and multi-band PSRCHIVE workflows) and `docs/installation.md` (CMake integration, CLI install, and build options), and tightened `README.md`.
+- **PSRFITS raw reads**:
+  - `SearchFile`/`SearchStream::read_raw()` copy stored time-major 8 and 16-bit samples, undecoded, into a caller buffer (pinned memory works), with per-row calibration in `RawCalibration`.
+  - `raw_supported()` and `raw_layout()` (`RawLayout`) say whether and how a block decodes; other layouts fall back to `read_samples()`.
+  - `decode_raw()` is the CPU reference decoder, sharing the per-sample code of `read_samples()`.
+  - `SearchStream` checks every file's layout up front (eager) or when `read_raw()` reaches it (lazy), and rolls back on error.
+- **PSRFITS I/O**: forward reads take each row's `DAT_WTS`/`DAT_OFFS`/`DAT_SCL` from the read-ahead stream instead of a separate read. Calibrated EDD reads on BeeGFS go from 0.61–0.63 to 0.93–0.95 GB/s on four cores, byte-identical. Fixes `prefetch_start()` discarding read-ahead mid-row.
+- **BlockSource**: `target<R>()` returns the wrapped reader (as `std::function::target`) to reach format fast paths such as `SearchStream::read_raw()`.
+- **Docs**: `docs/cutout.md` and `docs/installation.md`; shorter `README.md`.
 
 ## [0.7.0] - 2026-12-03
 

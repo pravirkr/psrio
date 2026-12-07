@@ -26,7 +26,7 @@ A high-performance, header-only C++20 library for reading, parsing, and streamin
 CPMAddPackage(
   NAME psrio
   GITHUB_REPOSITORY pravirkr/psrio
-  GIT_TAG v0.7.0
+  GIT_TAG v0.7.5
 )
 
 target_link_libraries(my_target PRIVATE psrio::psrio)
@@ -62,8 +62,8 @@ while (reader.tell() < reader.nsamples()) {
 
 // Or load into memory and export
 auto ts = psrio::TimeSeries::from_file("observation.dat");
-ts.to_tim("processed.tim");
-ts.to_dat("processed"); // writes processed.dat + processed.inf
+const auto tim = ts.to_tim("processed.tim");  // returns the written path
+const auto dat = ts.to_dat("processed");      // writes processed.dat + processed.inf
 ```
 
 ### Intensity Streaming, RFI Cleaning & In-Memory `digifil`
@@ -130,7 +130,7 @@ auto volts = source.read_samples<std::complex<float>>(1024);
 
 ## The `psrio` CLI
 
-Every command accepts one or more files (chronologically sorted), quoted globs (`"/data/obs/*.sf"`), `@filelist.txt` / `--file-list`, and `-j` threads.
+Commands take one or more input paths (shell globs work); multi-file streams join them in chronological order. `digifil` also expands quoted globs (`"/data/obs/*.sf"`), `@filelist.txt`, and `--file-list`. Every command except `inspect` takes `-j` threads.
 
 | Command | Equivalent |
 |---|---|
@@ -157,7 +157,7 @@ psrio -v digifil "/data/obs/*.sf" \
 ```
 
 - See **[docs/cutout.md](docs/cutout.md)** for full `cutout` options, `--toa-freq` conventions, multi-band stitching, and PSRCHIVE workflows.
-- HPC flags: `--progress auto|none` (log-friendly when redirected), `--io-buffer-mb` (read-ahead budget, default `128` MiB/file), `--cont` (lazy contiguous multi-file mode), `--drop-cache` (Linux page-cache eviction).
+- HPC flags: `--progress auto|bar|log|none` (`auto` is log-friendly when redirected), `--io-buffer-mb` (read-ahead budget, default `128` MiB/file), `--cont` (lazy contiguous multi-file mode), `--drop-cache` (Linux page-cache eviction).
 
 ---
 
