@@ -267,9 +267,174 @@ struct PolPlan {
     return static_cast<int>(value);
 }
 
+/// Calibration of one decoded sample: the first and second summed products.
+struct RowCalibration {
+    const float* scl0{nullptr};
+    const float* off0{nullptr};
+    const float* scl1{nullptr};
+    const float* off1{nullptr};
+    const float* wts{nullptr};
+    float zero{0.0F};
+};
+
+/// Stokes I of one time-major 8-bit sample. @p raw0 and @p raw1 hold the
+/// first and second products of @p nchan channels.
+template <bool Signed, bool Sum, bool Calibrated>
+inline void decode_u8_row(const std::uint8_t* raw0,
+                          const std::uint8_t* raw1,
+                          const RowCalibration& cal,
+                          std::size_t nchan,
+                          float* out) noexcept {
+    const auto as_float = [](std::uint8_t raw) {
+        if constexpr (Signed) {
+            return static_cast<float>(static_cast<std::int8_t>(raw));
+        } else {
+            return static_cast<float>(raw);
+        }
+    };
+    if constexpr (!Calibrated) {
+        for (std::size_t chan = 0; chan < nchan; ++chan) {
+            // NOLINTNEXTLINE(misc-const-correctness): summed when Sum
+            float value = as_float(raw0[chan]);
+            if constexpr (Sum) {
+                value += as_float(raw1[chan]);
+            }
+            out[chan] = value;
+        }
+        return;
+    }
+    const float* scl0 = cal.scl0;
+    const float* off0 = cal.off0;
+    const float* scl1 = cal.scl1;
+    const float* off1 = cal.off1;
+    const float* wts  = cal.wts;
+    const float zero  = cal.zero;
+    PSRIO_OMP(omp simd)
+    for (std::size_t chan = 0; chan < nchan; ++chan) {
+        // NOLINTNEXTLINE(misc-const-correctness): summed when Sum
+        float value = ((as_float(raw0[chan]) - zero) * scl0[chan]) + off0[chan];
+        if constexpr (Sum) {
+            value += ((as_float(raw1[chan]) - zero) * scl1[chan]) + off1[chan];
+        }
+        out[chan] = value * wts[chan];
+    }
+}
+
+/// Stokes I of one time-major 16-bit sample. @p base0 and @p base1 hold the
+/// first and second products; ZERO_OFF does not apply.
+template <bool Sum>
+inline void decode_i16_row(const std::byte* base0,
+                           const std::byte* base1,
+                           bool little_endian,
+                           bool calibrated,
+                           const RowCalibration& cal,
+                           std::size_t nchan,
+                           float* out) noexcept {
+    const auto load_i16 = [&](const std::byte* ptr) {
+        return little_endian
+                   ? ::psrio::detail::load_little_endian<std::int16_t>(ptr)
+                   : load_be<std::int16_t>(ptr);
+    };
+    if (!calibrated) {
+        for (std::size_t chan = 0; chan < nchan; ++chan) {
+            // NOLINTNEXTLINE(misc-const-correctness): summed when Sum
+            auto value = static_cast<float>(load_i16(base0 + (chan * 2U)));
+            if constexpr (Sum) {
+                value += static_cast<float>(load_i16(base1 + (chan * 2U)));
+            }
+            out[chan] = value;
+        }
+        return;
+    }
+    const float* scl0 = cal.scl0;
+    const float* off0 = cal.off0;
+    const float* scl1 = cal.scl1;
+    const float* off1 = cal.off1;
+    const float* wts  = cal.wts;
+    for (std::size_t chan = 0; chan < nchan; ++chan) {
+        const auto first = static_cast<float>(load_i16(base0 + (chan * 2U)));
+        // NOLINTNEXTLINE(misc-const-correctness): summed when Sum
+        float value = (first * scl0[chan]) + off0[chan];
+        if constexpr (Sum) {
+            const auto second =
+                static_cast<float>(load_i16(base1 + (chan * 2U)));
+            value += (second * scl1[chan]) + off1[chan];
+        }
+        out[chan] = value * wts[chan];
+    }
+}
+
 } // namespace psrio::formats::psrfits::detail
 
 namespace psrio::formats::psrfits {
+
+/**
+ * @brief How the stored samples from SearchFile::read_raw() decode to the
+ *        Stokes I that read_samples() returns.
+ *
+ * A raw sample is `npol * nchan` values of `nbits` bits, `[pol][chan]`, in
+ * the stored channel order. Stokes I of channel `c` is product `pol0`, plus
+ * product `pol0 + 1` when `sum`. With `calibrated`, each product value `v`
+ * becomes `(v - zero) * scale + offset` and the result is multiplied by the
+ * channel weight (RawCalibration); otherwise the product values are added
+ * as they are.
+ */
+struct RawLayout {
+    std::uint64_t nchan{0};
+    std::uint64_t npol{0};
+    /// 8 (unsigned, or signed with `signint`) or 16 (signed).
+    int nbits{0};
+    /// Bytes in one raw sample: `npol * nchan * nbits / 8`.
+    std::uint64_t sample_bytes{0};
+    std::uint64_t pol0{0};
+    bool sum{false};
+    /// 8-bit values are `int8` (SIGNINT = 1).
+    bool signint{false};
+    /// 16-bit values are little-endian (raw byte column); else big-endian.
+    bool little_endian{false};
+    /// Apply DAT_SCL/DAT_OFFS/ZERO_OFF and DAT_WTS (DecodeOptions).
+    bool calibrated{false};
+    /// |ZERO_OFF| subtracted from 8-bit values; 0 for 16-bit or without
+    /// DecodeOptions::scloffs.
+    float zero{0.0F};
+
+    bool operator==(const RawLayout&) const = default;
+};
+
+/// Samples `[first, first + count)` of a raw block that share one SUBINT
+/// row's calibration.
+struct RawSegment {
+    std::uint64_t first{0};
+    std::uint64_t count{0};
+};
+
+/**
+ * @brief Calibration for a block from read_raw().
+ *
+ * Segment `k` uses `scales` and `offsets` at `k * npol * nchan`
+ * (`[pol][chan]`) and `weights` at `k * nchan`. The arrays are empty when the
+ * layout is not calibrated. A disabled option is filled with its identity
+ * (scale 1, offset 0, weight 1).
+ */
+struct RawCalibration {
+    std::vector<RawSegment> segments;
+    std::vector<float> scales;
+    std::vector<float> offsets;
+    std::vector<float> weights;
+
+    /// Samples covered by the segments.
+    [[nodiscard]] std::uint64_t nsamples() const noexcept {
+        return segments.empty() ? 0U
+                                : segments.back().first + segments.back().count;
+    }
+
+    void clear() noexcept {
+        segments.clear();
+        scales.clear();
+        offsets.clear();
+        weights.clear();
+    }
+};
 
 /// How SearchFile turns stored DATA into float samples.
 struct DecodeOptions {
@@ -488,6 +653,27 @@ public:
      */
     std::uint64_t read_products(std::uint64_t count, std::span<float> dest);
 
+    /// True when DATA is stored time-major at 8 or 16 bits, so read_raw()
+    /// applies. Other layouts decode on the host with read_samples().
+    [[nodiscard]] bool raw_supported() const noexcept { return m_layout.fast; }
+
+    /// How read_raw() samples decode to Stokes I.
+    [[nodiscard]] RawLayout raw_layout() const;
+
+    /**
+     * Copy up to @p count stored samples, undecoded, into @p dest
+     * (`count * raw_layout().sample_bytes` bytes; may be pinned memory), and
+     * replace @p cal with their calibration (preserving vector capacity).
+     * Channels stay in the stored order (fswap does not apply). decode_raw()
+     * turns the block into what read_samples() returns (before fswap).
+     * @return Samples read; short only at the end of the file.
+     * @throws ValidationError if raw_supported() is false or @p dest is too
+     *         small.
+     */
+    std::uint64_t read_raw(std::uint64_t count,
+                           std::span<std::byte> dest,
+                           RawCalibration& cal);
+
     /// Floats per sample from read_products(): NPOL * NCHAN.
     [[nodiscard]] std::uint64_t product_values() const noexcept {
         return m_npol * m_nchan;
@@ -520,6 +706,14 @@ public:
     }
 
 private:
+    friend class SearchStream;
+
+    /// Append up to @p count raw samples into @p dest and their segments into
+    /// @p cal (used by SearchStream across files). Rolls back @p cal on error.
+    std::uint64_t read_raw_append(std::uint64_t count,
+                                  std::span<std::byte> dest,
+                                  RawCalibration& cal);
+
     void load(const std::filesystem::path& path);
     void load_geometry();
     void load_frequencies();
@@ -556,6 +750,30 @@ private:
     }
     void check_sample_request(std::uint64_t count,
                               std::size_t dest_values) const;
+
+    /// Pointers into one row's calibration arrays for the decoded products.
+    [[nodiscard]] detail::RowCalibration
+    row_calibration(const float* scales,
+                    const float* offsets,
+                    const float* weights) const noexcept;
+
+    /// Read @p count stored samples of row @p isub from sample @p isamp into
+    /// @p dest, streaming forward reads as stage() does. Time-major only.
+    void read_data(std::uint64_t isub,
+                   std::uint64_t isamp,
+                   std::uint64_t count,
+                   std::span<std::byte> dest);
+
+    /// Read @p range into @p dest, through the read-ahead stream when the
+    /// read is part of a @p forward stream.
+    void fetch(const detail::CellRange& range,
+               bool forward,
+               std::span<std::byte> dest);
+
+    /// True when reading sample @p isamp of row @p isub continues the
+    /// current forward stream.
+    [[nodiscard]] bool continues_stream(std::uint64_t isub,
+                                        std::uint64_t isamp) const noexcept;
 
     template <bool Signed, bool Sum, bool Calibrated>
     void decode_u8(const std::byte* cell,
@@ -1202,45 +1420,20 @@ inline void SearchFile::decode_u8(const std::byte* cell,
                                   std::uint64_t isamp,
                                   std::span<float> dest) const {
     const auto nchan = static_cast<std::size_t>(m_nchan);
-    const auto pol0  = static_cast<std::size_t>(m_pol0);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
     const auto* raw0 = reinterpret_cast<const std::uint8_t*>(
         cell + (((isamp * m_npol) + m_pol0) * m_nchan));
-    const auto* raw1    = raw0 + nchan;
-    float* out          = dest.data();
-    const auto as_float = [](std::uint8_t raw) {
-        if constexpr (Signed) {
-            return static_cast<float>(static_cast<std::int8_t>(raw));
+    // Uncalibrated reads may leave the calibration arrays empty.
+    const auto cal = [&] {
+        if constexpr (Calibrated) {
+            return row_calibration(m_scales.data(), m_offsets.data(),
+                                   m_weights.data());
         } else {
-            return static_cast<float>(raw);
+            return detail::RowCalibration{};
         }
-    };
-    if constexpr (!Calibrated) {
-        for (std::size_t chan = 0; chan < nchan; ++chan) {
-            // NOLINTNEXTLINE(misc-const-correctness): summed when Sum
-            float value = as_float(raw0[chan]);
-            if constexpr (Sum) {
-                value += as_float(raw1[chan]);
-            }
-            out[chan] = value;
-        }
-        return;
-    }
-    const float* scl0 = m_scales.data() + (pol0 * nchan);
-    const float* off0 = m_offsets.data() + (pol0 * nchan);
-    const float* scl1 = scl0 + nchan;
-    const float* off1 = off0 + nchan;
-    const float* wts  = m_weights.data();
-    const float zero  = m_zero;
-    PSRIO_OMP(omp simd)
-    for (std::size_t chan = 0; chan < nchan; ++chan) {
-        // NOLINTNEXTLINE(misc-const-correctness): summed when Sum
-        float value = ((as_float(raw0[chan]) - zero) * scl0[chan]) + off0[chan];
-        if constexpr (Sum) {
-            value += ((as_float(raw1[chan]) - zero) * scl1[chan]) + off1[chan];
-        }
-        out[chan] = value * wts[chan];
-    }
+    }();
+    detail::decode_u8_row<Signed, Sum, Calibrated>(raw0, raw0 + nchan, cal,
+                                                   nchan, dest.data());
 }
 
 template <bool Sum>
@@ -1248,43 +1441,16 @@ inline void SearchFile::decode_i16(const std::byte* cell,
                                    std::uint64_t isamp,
                                    std::span<float> dest) const {
     const auto nchan  = static_cast<std::size_t>(m_nchan);
-    const auto pol0   = static_cast<std::size_t>(m_pol0);
     const auto* base0 = cell + ((((isamp * m_npol) + m_pol0) * m_nchan) * 2U);
-    const auto* base1 = base0 + (nchan * 2U);
     const bool calibrated = m_options.scloffs || m_options.weights;
-    float* out            = dest.data();
-    const auto load_i16   = [&](const std::byte* ptr) {
-        return m_layout.little_endian_i16
-                   ? ::psrio::detail::load_little_endian<std::int16_t>(ptr)
-                   : detail::load_be<std::int16_t>(ptr);
-    };
-    if (!calibrated) {
-        for (std::size_t chan = 0; chan < nchan; ++chan) {
-            // NOLINTNEXTLINE(misc-const-correctness): summed when Sum
-            auto value = static_cast<float>(load_i16(base0 + (chan * 2U)));
-            if constexpr (Sum) {
-                value += static_cast<float>(load_i16(base1 + (chan * 2U)));
-            }
-            out[chan] = value;
-        }
-        return;
+    detail::RowCalibration cal{};
+    if (calibrated) {
+        cal = row_calibration(m_scales.data(), m_offsets.data(),
+                              m_weights.data());
     }
-    const float* scl0 = m_scales.data() + (pol0 * nchan);
-    const float* off0 = m_offsets.data() + (pol0 * nchan);
-    const float* scl1 = scl0 + nchan;
-    const float* off1 = off0 + nchan;
-    const float* wts  = m_weights.data();
-    for (std::size_t chan = 0; chan < nchan; ++chan) {
-        const auto first = static_cast<float>(load_i16(base0 + (chan * 2U)));
-        // NOLINTNEXTLINE(misc-const-correctness): summed when Sum
-        float value = (first * scl0[chan]) + off0[chan];
-        if constexpr (Sum) {
-            const auto second =
-                static_cast<float>(load_i16(base1 + (chan * 2U)));
-            value += (second * scl1[chan]) + off1[chan];
-        }
-        out[chan] = value * wts[chan];
-    }
+    detail::decode_i16_row<Sum>(base0, base0 + (nchan * 2U),
+                                m_layout.little_endian_i16, calibrated, cal,
+                                nchan, dest.data());
 }
 
 template <bool Sum>
@@ -1394,13 +1560,7 @@ inline SearchFile::Staged SearchFile::stage(std::uint64_t isub,
         };
     }
     m_file.ensure_open();
-    // A read that starts where the staged run ends is part of a forward
-    // stream; only then does the rest of the file stream ahead.
-    const bool forward =
-        (m_stage_row == isub && isamp == m_stage_last) ||
-        (m_stage_last == m_nsblk && m_stage_row + 1U == isub && isamp == 0U) ||
-        (m_stage_row == std::numeric_limits<std::uint64_t>::max() &&
-         isub == 0U && isamp == 0U);
+    const bool forward = continues_stream(isub, isamp);
     m_file.release(m_stage_range.offset, m_stage_range.nbytes);
     if (m_data_row != isub) {
         m_data_range = data_range(isub);
@@ -1420,21 +1580,7 @@ inline SearchFile::Staged SearchFile::stage(std::uint64_t isub,
     }
     // Other layouts interleave time with the other axes: read the row.
     m_stage.resize(static_cast<std::size_t>(range.nbytes));
-    if (m_ahead != nullptr &&
-        (!m_ahead->covers(range.offset, range.nbytes) ||
-         (range.offset - m_ahead->position()) > m_ahead->window_bytes())) {
-        m_ahead.reset();
-    }
-    // Time-major rows stored in the table stream through m_ahead.
-    if (m_ahead == nullptr && forward && m_prefetch && m_layout.fast &&
-        !m_data.heap) {
-        start_read_ahead(range.offset);
-    }
-    if (m_ahead != nullptr) {
-        m_ahead->read(range.offset, m_stage);
-    } else {
-        m_file.read_at(range.offset, m_stage);
-    }
+    fetch(range, forward, m_stage);
     m_stage_row   = isub;
     m_stage_first = first;
     m_stage_last  = last;
@@ -1446,10 +1592,179 @@ inline SearchFile::Staged SearchFile::stage(std::uint64_t isub,
     };
 }
 
+// A read that starts where the last run ends is part of a forward stream;
+// only then does the rest of the file stream ahead.
+inline bool SearchFile::continues_stream(std::uint64_t isub,
+                                         std::uint64_t isamp) const noexcept {
+    return (m_stage_row == isub && isamp == m_stage_last) ||
+           (m_stage_last == m_nsblk && m_stage_row + 1U == isub &&
+            isamp == 0U) ||
+           (m_stage_row == std::numeric_limits<std::uint64_t>::max() &&
+            isub == 0U && isamp == 0U);
+}
+
+inline void SearchFile::fetch(const detail::CellRange& range,
+                              bool forward,
+                              std::span<std::byte> dest) {
+    if (m_ahead != nullptr &&
+        (!m_ahead->covers(range.offset, range.nbytes) ||
+         (range.offset - m_ahead->position()) > m_ahead->window_bytes())) {
+        m_ahead.reset();
+    }
+    // Time-major rows stored in the table stream through m_ahead.
+    if (m_ahead == nullptr && forward && m_prefetch && m_layout.fast &&
+        !m_data.heap) {
+        start_read_ahead(range.offset);
+    }
+    if (m_ahead != nullptr) {
+        m_ahead->read(range.offset, dest);
+    } else {
+        m_file.read_at(range.offset, dest);
+    }
+}
+
+inline void SearchFile::read_data(std::uint64_t isub,
+                                  std::uint64_t isamp,
+                                  std::uint64_t count,
+                                  std::span<std::byte> dest) {
+    m_file.ensure_open();
+    const bool forward = continues_stream(isub, isamp);
+    m_file.release(m_stage_range.offset, m_stage_range.nbytes);
+    if (m_data_row != isub) {
+        m_data_range = data_range(isub);
+        m_data_row   = isub;
+    }
+    const auto stride = m_data_bytes / m_nsblk;
+    detail::CellRange range{m_data_range};
+    range.offset = m_data_range.offset + (isamp * stride);
+    range.nbytes = count * stride;
+    fetch(range, forward, dest);
+    // The run went to the caller, not to m_stage: mark the stream position
+    // without a staged run, so stage() reads again.
+    m_stage_row   = isub;
+    m_stage_first = isamp + count;
+    m_stage_last  = isamp + count;
+    m_stage_range = range;
+}
+
+inline detail::RowCalibration
+SearchFile::row_calibration(const float* scales,
+                            const float* offsets,
+                            const float* weights) const noexcept {
+    const auto nchan = static_cast<std::size_t>(m_nchan);
+    const auto pol0  = static_cast<std::size_t>(m_pol0);
+    return detail::RowCalibration{
+        .scl0 = scales + (pol0 * nchan),
+        .off0 = offsets + (pol0 * nchan),
+        .scl1 = scales + ((pol0 + 1U) * nchan),
+        .off1 = offsets + ((pol0 + 1U) * nchan),
+        .wts  = weights,
+        .zero = m_zero,
+    };
+}
+
+inline RawLayout SearchFile::raw_layout() const {
+    return RawLayout{
+        .nchan         = m_nchan,
+        .npol          = m_npol,
+        .nbits         = m_input_nbits,
+        .sample_bytes  = m_data_bytes / m_nsblk,
+        .pol0          = m_pol0,
+        .sum           = m_sum,
+        .signint       = m_signint,
+        .little_endian = m_layout.little_endian_i16,
+        .calibrated    = m_options.scloffs || m_options.weights,
+        .zero          = m_input_nbits == 8 ? m_zero : 0.0F,
+    };
+}
+
+inline std::uint64_t SearchFile::read_raw(std::uint64_t count,
+                                          std::span<std::byte> dest,
+                                          RawCalibration& cal) {
+    cal.clear();
+    return read_raw_append(count, dest, cal);
+}
+
+inline std::uint64_t SearchFile::read_raw_append(std::uint64_t count,
+                                                 std::span<std::byte> dest,
+                                                 RawCalibration& cal) {
+    if (!raw_supported()) {
+        throw ValidationError(
+            "psrio: read_raw needs time-major 8 or 16-bit DATA");
+    }
+    const auto stride = m_data_bytes / m_nsblk;
+    if (count > 0U &&
+        stride > (std::numeric_limits<std::uint64_t>::max() / count)) {
+        throw ValidationError("psrio: requested sample block is too large");
+    }
+    if (dest.size() < count * stride) {
+        throw ValidationError(fmt::format(
+            "psrio: destination has {} bytes but the block needs {}",
+            dest.size(), count * stride));
+    }
+    if (m_sample > m_nsamples) {
+        throw ValidationError(
+            "psrio: reader cursor is past the readable samples");
+    }
+    const bool calibrated = m_options.scloffs || m_options.weights;
+    const auto to_read    = std::min(count, m_nsamples - m_sample);
+    const auto per_row    = static_cast<std::size_t>(m_npol * m_nchan);
+    const auto nchan      = static_cast<std::size_t>(m_nchan);
+    const auto saved_segs = cal.segments.size();
+    const auto saved_scl  = cal.scales.size();
+    const auto saved_off  = cal.offsets.size();
+    const auto saved_wts  = cal.weights.size();
+    auto segment_row      = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t index   = 0;
+    try {
+        while (index < to_read) {
+            const auto global = m_sample + index;
+            const auto isub   = global / m_nsblk;
+            const auto isamp  = global % m_nsblk;
+            load_calibration(isub);
+            const auto run = std::min(to_read - index, m_nsblk - isamp);
+            read_data(isub, isamp, run,
+                      dest.subspan(static_cast<std::size_t>(index * stride),
+                                   static_cast<std::size_t>(run * stride)));
+            if (segment_row == isub) {
+                cal.segments.back().count += run;
+            } else {
+                cal.segments.push_back(
+                    RawSegment{.first = cal.nsamples(), .count = run});
+                if (calibrated) {
+                    cal.scales.insert(cal.scales.end(), m_scales.begin(),
+                                      m_scales.begin() +
+                                          static_cast<std::ptrdiff_t>(per_row));
+                    cal.offsets.insert(
+                        cal.offsets.end(), m_offsets.begin(),
+                        m_offsets.begin() +
+                            static_cast<std::ptrdiff_t>(per_row));
+                    cal.weights.insert(cal.weights.end(), m_weights.begin(),
+                                       m_weights.begin() +
+                                           static_cast<std::ptrdiff_t>(nchan));
+                }
+                segment_row = isub;
+            }
+            index += run;
+        }
+    } catch (...) {
+        cal.segments.resize(saved_segs);
+        cal.scales.resize(saved_scl);
+        cal.offsets.resize(saved_off);
+        cal.weights.resize(saved_wts);
+        throw;
+    }
+    m_sample += to_read;
+    return to_read;
+}
+
 inline void SearchFile::start_read_ahead(std::uint64_t offset) {
     m_file.ensure_open();
     const auto last = data_range(m_table.nrows - 1U);
-    m_ahead         = std::make_unique<::psrio::detail::ReadAhead>(
+    if (offset >= last.offset + last.nbytes) {
+        return;
+    }
+    m_ahead = std::make_unique<::psrio::detail::ReadAhead>(
         m_file.duplicate(), offset, last.offset + last.nbytes,
         m_read_ahead_blocks);
 }
@@ -1461,8 +1776,15 @@ inline void SearchFile::prefetch_start(std::uint64_t start_sample) {
     const auto isub = std::min(start_sample / m_nsblk, m_table.nrows - 1U);
     const auto isamp =
         start_sample / m_nsblk < m_table.nrows ? start_sample % m_nsblk : 0U;
-    const auto stride = m_data_bytes / m_nsblk;
-    const auto offset = data_range(isub).offset + (isamp * stride);
+    std::uint64_t offset = 0;
+    if (m_stage_row == isub && isamp >= m_stage_first && isamp < m_stage_last) {
+        // Samples [isamp, m_stage_last) are already in m_stage; continue
+        // streaming past the staged range instead of restarting m_ahead.
+        offset = m_stage_range.offset + m_stage_range.nbytes;
+    } else {
+        const auto stride = m_data_bytes / m_nsblk;
+        offset            = data_range(isub).offset + (isamp * stride);
+    }
     if (m_ahead != nullptr) {
         if (m_ahead->covers(offset, 0U) &&
             (offset - m_ahead->position()) <= m_ahead->window_bytes()) {
@@ -1879,6 +2201,130 @@ inline std::vector<std::byte> SearchFile::read_bytes(std::uint64_t nbytes) {
     const auto actual = read_bytes(nbytes, out);
     out.resize(static_cast<std::size_t>(actual));
     return out;
+}
+
+/**
+ * Decode a block from read_raw() to calibrated Stokes I, as read_samples()
+ * does (the same per-sample code), into @p dest: `cal.nsamples() * nchan`
+ * floats, channels in the stored order. The CPU reference for decoders that
+ * run elsewhere, such as on a GPU.
+ * @throws ValidationError if the sizes do not match @p layout.
+ */
+inline void decode_raw(const RawLayout& layout,
+                       std::span<const std::byte> data,
+                       const RawCalibration& cal,
+                       std::span<float> dest) {
+    const auto checked_size = [](std::uint64_t left, std::uint64_t right) {
+        if (left != 0U &&
+            right > (std::numeric_limits<std::uint64_t>::max() / left)) {
+            throw ValidationError("psrio: raw block size overflows");
+        }
+        return left * right;
+    };
+    if ((layout.nbits != 8 && layout.nbits != 16) || layout.npol == 0U ||
+        layout.pol0 >= layout.npol ||
+        (layout.sum && layout.pol0 + 1U >= layout.npol)) {
+        throw ValidationError("psrio: raw layout is not 8 or 16-bit "
+                              "time-major data");
+    }
+    const auto bytes_per_value_u64 =
+        static_cast<std::uint64_t>(layout.nbits / 8);
+    const auto per_row_u64     = checked_size(layout.npol, layout.nchan);
+    const auto expected_stride = checked_size(per_row_u64, bytes_per_value_u64);
+    if (layout.sample_bytes != expected_stride) {
+        throw ValidationError("psrio: raw layout is not 8 or 16-bit "
+                              "time-major data");
+    }
+    std::uint64_t max_sample = 0;
+    for (const auto& segment : cal.segments) {
+        if (segment.first >
+            std::numeric_limits<std::uint64_t>::max() - segment.count) {
+            throw ValidationError("psrio: raw segment sample range overflows");
+        }
+        max_sample = std::max(max_sample, segment.first + segment.count);
+    }
+    const auto need_bytes  = checked_size(max_sample, layout.sample_bytes);
+    const auto need_floats = checked_size(max_sample, layout.nchan);
+    if (need_bytes > data.size() || need_floats > dest.size()) {
+        throw ValidationError(
+            "psrio: raw block or destination is smaller than its segments");
+    }
+    const auto nseg = cal.segments.size();
+    if (layout.calibrated) {
+        const auto need_cal =
+            checked_size(static_cast<std::uint64_t>(nseg), per_row_u64);
+        const auto need_wts =
+            checked_size(static_cast<std::uint64_t>(nseg), layout.nchan);
+        if (cal.scales.size() < need_cal || cal.offsets.size() < need_cal ||
+            cal.weights.size() < need_wts) {
+            throw ValidationError(
+                "psrio: raw calibration does not cover every segment");
+        }
+    }
+    const auto nchan           = static_cast<std::size_t>(layout.nchan);
+    const auto per_row         = static_cast<std::size_t>(per_row_u64);
+    const auto stride          = static_cast<std::size_t>(layout.sample_bytes);
+    const auto pol0            = static_cast<std::size_t>(layout.pol0);
+    const auto bytes_per_value = static_cast<std::size_t>(bytes_per_value_u64);
+    for (std::size_t seg = 0; seg < nseg; ++seg) {
+        const auto& segment = cal.segments[seg];
+        detail::RowCalibration row{};
+        if (layout.calibrated) {
+            const float* scales  = cal.scales.data() + (seg * per_row);
+            const float* offsets = cal.offsets.data() + (seg * per_row);
+            row                  = detail::RowCalibration{
+                .scl0 = scales + (pol0 * nchan),
+                .off0 = offsets + (pol0 * nchan),
+                .scl1 = scales + ((pol0 + 1U) * nchan),
+                .off1 = offsets + ((pol0 + 1U) * nchan),
+                .wts  = cal.weights.data() + (seg * nchan),
+                .zero = layout.zero,
+            };
+        }
+        for (std::uint64_t index = 0; index < segment.count; ++index) {
+            const auto sample = static_cast<std::size_t>(segment.first + index);
+            const std::byte* first  = data.data() + (sample * stride) +
+                                      (pol0 * nchan * bytes_per_value);
+            const std::byte* second = first + (nchan * bytes_per_value);
+            float* out              = dest.data() + (sample * nchan);
+            if (layout.nbits == 16) {
+                if (layout.sum) {
+                    detail::decode_i16_row<true>(
+                        first, second, layout.little_endian, layout.calibrated,
+                        row, nchan, out);
+                } else {
+                    detail::decode_i16_row<false>(
+                        first, second, layout.little_endian, layout.calibrated,
+                        row, nchan, out);
+                }
+                continue;
+            }
+            // NOLINTBEGIN(cppcoreguidelines-pro-type-reinterpret-cast)
+            const auto* raw0 = reinterpret_cast<const std::uint8_t*>(first);
+            const auto* raw1 = reinterpret_cast<const std::uint8_t*>(second);
+            // NOLINTEND(cppcoreguidelines-pro-type-reinterpret-cast)
+            const auto run = [&]<bool Signed, bool Sum> {
+                if (layout.calibrated) {
+                    detail::decode_u8_row<Signed, Sum, true>(raw0, raw1, row,
+                                                             nchan, out);
+                } else {
+                    detail::decode_u8_row<Signed, Sum, false>(raw0, raw1, row,
+                                                              nchan, out);
+                }
+            };
+            if (layout.signint) {
+                if (layout.sum) {
+                    run.template operator()<true, true>();
+                } else {
+                    run.template operator()<true, false>();
+                }
+            } else if (layout.sum) {
+                run.template operator()<false, true>();
+            } else {
+                run.template operator()<false, false>();
+            }
+        }
+    }
 }
 
 } // namespace psrio::formats::psrfits

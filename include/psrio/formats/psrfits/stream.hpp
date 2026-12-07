@@ -378,6 +378,26 @@ public:
             });
     }
 
+    /// True when the stream stores time-major 8 or 16-bit DATA with a
+    /// matching raw layout across every file opened so far, so read_raw()
+    /// applies. For lazy streams each later file is checked when opened.
+    [[nodiscard]] bool raw_supported() const noexcept {
+        return m_raw_supported;
+    }
+
+    /// How read_raw() samples decode (SearchFile::raw_layout()); every file
+    /// must agree.
+    [[nodiscard]] RawLayout raw_layout() const noexcept { return m_raw_layout; }
+
+    /// Stored samples across files (SearchFile::read_raw()), replacing @p cal
+    /// with their calibration (preserving vector capacity).
+    /// @throws ValidationError if raw_supported() is false (non-8/16-bit or
+    ///         non-time-major DATA) or @p dest is too small.
+    /// @throws FormatError if a file's raw layout differs from the first.
+    std::uint64_t read_raw(std::uint64_t count,
+                           std::span<std::byte> dest,
+                           RawCalibration& cal);
+
     /// Floats per sample from read_products(): NPOL * NCHAN.
     [[nodiscard]] std::uint64_t product_values() const noexcept {
         return m_npol * m_nchan;
@@ -454,6 +474,7 @@ private:
                               const Read& read);
 
     std::vector<File> m_files;
+    RawLayout m_raw_layout{};
     sigproc::FilterbankHeader m_header{};
     stream_detail::FirstMeta m_first_meta{};
     DecodeOptions m_decode_options{};
@@ -482,6 +503,8 @@ private:
     bool m_reordered{false};
     bool m_lazy{false};
     bool m_all_opened{false};
+    bool m_raw_supported{false};
+    bool m_raw_layout_mismatch{false};
     double m_tsamp{0.0};
     double m_tstart{0.0};
     double m_fch1{0.0};
@@ -513,6 +536,8 @@ inline void SearchStream::init_metadata(const SearchFile& first) {
     m_centre           = first.center_frequency();
     m_raj              = first.raj();
     m_dej              = first.dej();
+    m_raw_supported    = first.raw_supported();
+    m_raw_layout       = first.raw_layout();
 }
 
 inline void SearchStream::publish_progress(std::size_t idx) const noexcept {
@@ -742,6 +767,11 @@ inline SearchStream::SearchStream(
             const auto& prev        = m_files[index - 1U];
             const auto& prev_reader = prev.open_reader();
             stream_detail::match_search(m_first_meta, cur, file.path.string());
+            if (m_raw_supported &&
+                (!cur.raw_supported() || cur.raw_layout() != m_raw_layout)) {
+                m_raw_supported       = false;
+                m_raw_layout_mismatch = true;
+            }
             if (check_contiguity) {
                 if (prev_reader.stt_imjd() == cur.stt_imjd() &&
                     prev_reader.stt_smjd() == cur.stt_smjd() &&
@@ -827,6 +857,37 @@ inline std::size_t SearchStream::index_at(std::uint64_t sample) const {
     return static_cast<std::size_t>(it - m_files.begin());
 }
 
+inline std::uint64_t SearchStream::read_raw(std::uint64_t count,
+                                            std::span<std::byte> dest,
+                                            RawCalibration& cal) {
+    if (m_raw_layout_mismatch) {
+        throw FormatError("psrio: raw sample layout (ZERO_OFF, SIGNINT, TDIM "
+                          "or products) differs between files");
+    }
+    if (!m_raw_supported) {
+        throw ValidationError(
+            "psrio: read_raw needs time-major 8 or 16-bit DATA");
+    }
+    cal.clear();
+    try {
+        return read_across(
+            count, dest, m_raw_layout.sample_bytes,
+            [this, &cal](SearchFile& reader, std::uint64_t take,
+                         std::span<std::byte> piece) {
+                if (!reader.raw_supported() ||
+                    reader.raw_layout() != m_raw_layout) {
+                    throw FormatError(
+                        "psrio: raw sample layout (ZERO_OFF, SIGNINT, TDIM or "
+                        "products) differs between files");
+                }
+                return reader.read_raw_append(take, piece, cal);
+            });
+    } catch (...) {
+        cal.clear();
+        throw;
+    }
+}
+
 template <typename T, typename Read>
 inline std::uint64_t SearchStream::read_across(std::uint64_t count,
                                                std::span<T> dest,
@@ -844,55 +905,64 @@ inline std::uint64_t SearchStream::read_across(std::uint64_t count,
             dest.size(), need));
     }
     if (m_lazy) {
-        std::uint64_t done = 0;
-        while (done < count) {
-            while (m_current_idx < m_files.size()) {
-                ensure_lazy_file(m_current_idx);
-                const auto& cur = m_files[m_current_idx];
-                if (m_sample + done < cur.first + cur.count) {
+        const auto saved_idx   = m_current_idx;
+        const auto saved_bytes = m_bytes_before_current;
+        std::uint64_t done     = 0;
+        try {
+            while (done < count) {
+                while (m_current_idx < m_files.size()) {
+                    ensure_lazy_file(m_current_idx);
+                    const auto& cur = m_files[m_current_idx];
+                    if (m_sample + done < cur.first + cur.count) {
+                        break;
+                    }
+                    m_files[m_current_idx].reader.reset();
+                    m_bytes_before_current += cur.bytes;
+                    ++m_current_idx;
+                }
+                if (m_current_idx >= m_files.size()) {
                     break;
                 }
-                m_files[m_current_idx].reader.reset();
-                m_bytes_before_current += cur.bytes;
-                ++m_current_idx;
-            }
-            if (m_current_idx >= m_files.size()) {
-                break;
-            }
-            const auto idx   = m_current_idx;
-            const auto local = (m_sample + done) - m_files[idx].first;
-            prefetch_window(idx, local);
-            auto& file = m_files[idx];
-            auto& cur  = file.open_reader();
-            publish_progress(idx);
-            const auto room = file.count - local;
-            const auto take = std::min(room, count - done);
-            cur.seek(local);
-            const auto piece =
-                dest.subspan(static_cast<std::size_t>(done * per_sample),
-                             static_cast<std::size_t>(take * per_sample));
-            const auto got = read(cur, take, piece);
-            if (got == 0U) {
-                break;
-            }
-            const auto remaining = file.count - (local + got);
-            if (remaining == 0U) {
-                // Close FD and free staging buffers as soon as a file ends.
-                file.reader.reset();
-                m_bytes_before_current += file.bytes;
-                m_current_idx = idx + 1U;
-                if (m_current_idx < m_files.size()) {
-                    prefetch_window(m_current_idx);
-                    publish_progress(m_current_idx);
-                } else if (m_progress) {
-                    m_progress->file_index        = idx;
-                    m_progress->file_first_sample = file.first;
-                    m_progress->file_samples      = file.count;
-                    m_progress->bytes_before_file = m_bytes_before_current;
-                    m_progress->file_bytes        = 0U;
+                const auto idx   = m_current_idx;
+                const auto local = (m_sample + done) - m_files[idx].first;
+                prefetch_window(idx, local);
+                auto& file = m_files[idx];
+                auto& cur  = file.open_reader();
+                publish_progress(idx);
+                const auto room = file.count - local;
+                const auto take = std::min(room, count - done);
+                cur.seek(local);
+                const auto piece =
+                    dest.subspan(static_cast<std::size_t>(done * per_sample),
+                                 static_cast<std::size_t>(take * per_sample));
+                const auto got = read(cur, take, piece);
+                if (got == 0U) {
+                    break;
                 }
+                const auto remaining = file.count - (local + got);
+                if (remaining == 0U) {
+                    // Close FD and free staging buffers as soon as a file ends.
+                    file.reader.reset();
+                    m_bytes_before_current += file.bytes;
+                    m_current_idx = idx + 1U;
+                    if (m_current_idx < m_files.size()) {
+                        prefetch_window(m_current_idx);
+                        publish_progress(m_current_idx);
+                    } else if (m_progress) {
+                        m_progress->file_index        = idx;
+                        m_progress->file_first_sample = file.first;
+                        m_progress->file_samples      = file.count;
+                        m_progress->bytes_before_file = m_bytes_before_current;
+                        m_progress->file_bytes        = 0U;
+                    }
+                }
+                done += got;
             }
-            done += got;
+        } catch (...) {
+            m_current_idx          = saved_idx;
+            m_bytes_before_current = saved_bytes;
+            publish_progress(m_current_idx);
+            throw;
         }
         m_sample += done;
         return done;
