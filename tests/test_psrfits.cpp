@@ -5,6 +5,7 @@
 #include "psrio/detail/exceptions.hpp"
 #include "psrio/digifil.hpp"
 #include "psrio/formats/psrfits.hpp"
+#include "psrio/packed.hpp"
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -668,6 +669,535 @@ TEST_CASE("SearchFile reads the same samples with and without read-ahead",
     REQUIRE(header.has_value());
     CHECK(header->nchans == 8);
     CHECK(header->refdm == std::optional<double>(12.5));
+}
+
+// Write a file whose every row has its own DAT_WTS, DAT_OFFS and DAT_SCL, so
+// a stale or misplaced metadata row changes the decoded values. @p data gets
+// the stored DATA bytes of every row, in file order.
+static void write_row_calibrated(const std::filesystem::path& path,
+                                 const Geometry& geo,
+                                 std::vector<std::byte>& data) {
+    const auto nchan = static_cast<std::size_t>(geo.nchan);
+    const auto nval  = static_cast<std::size_t>(geo.npol) * nchan;
+    std::vector<double> freqs;
+    freqs.reserve(nchan);
+    for (int chan = 0; chan < geo.nchan; ++chan) {
+        freqs.push_back(100.0 + (0.5 * chan));
+    }
+    std::vector<std::byte> table;
+    for (int row = 0; row < geo.nsub; ++row) {
+        std::vector<float> weights(nchan);
+        std::vector<float> offsets(nval);
+        std::vector<float> scales(nval);
+        const auto shift = static_cast<std::size_t>(row);
+        for (std::size_t index = 0; index < weights.size(); ++index) {
+            const bool zapped = (index + shift) % 5U == 0U;
+            weights[index] =
+                zapped ? 0.0F : 0.5F + (0.125F * static_cast<float>(row));
+        }
+        for (std::size_t index = 0; index < scales.size(); ++index) {
+            const auto step = (shift * 3U) + (index % 7U);
+            offsets[index]  = static_cast<float>(row) -
+                              (0.25F * static_cast<float>(index % 4U));
+            scales[index]   = 1.0F + (0.0625F * static_cast<float>(step));
+        }
+        push_row_prefix(table, geo, freqs, weights, offsets, scales,
+                        geo.nsblk * geo.tbin,
+                        (row + 0.5) * geo.nsblk * geo.tbin);
+        const auto before = table.size();
+        for (int samp = 0; samp < geo.nsblk; ++samp) {
+            for (int pol = 0; pol < geo.npol; ++pol) {
+                for (int chan = 0; chan < geo.nchan; ++chan) {
+                    const int value =
+                        ((row * 37) + (samp * 11) + (pol * 5) + chan) % 253;
+                    if (geo.nbits == 16) {
+                        append_be(table, static_cast<std::int16_t>(
+                                             (value * 97) - 9000));
+                    } else {
+                        append_be(table, static_cast<std::uint8_t>(value));
+                    }
+                }
+            }
+        }
+        data.insert(data.end(),
+                    table.begin() + static_cast<std::ptrdiff_t>(before),
+                    table.end());
+    }
+    FitsFileBytes file;
+    primary_cards(file);
+    subint_header(file, geo, table.size() / static_cast<std::size_t>(geo.nsub));
+    file.raw(table);
+    file.pad_data();
+    file.write(path);
+}
+
+TEST_CASE("SearchFile streams per-row calibration with the data",
+          "[psrfits][readahead]") {
+    Geometry geo;
+    geo.nchan = 8;
+    geo.npol  = 4;
+    geo.nsblk = 64;
+    geo.nsub  = 7;
+    const TempPath path("psrio-psrfits-meta-stream.sf");
+    std::vector<std::byte> data;
+    write_row_calibrated(path.path(), geo, data);
+
+    SearchFile direct(path.path());
+    direct.set_prefetch(false);
+    const auto total    = direct.nsamples();
+    const auto expected = direct.read_samples<float>(total);
+
+    for (const std::uint64_t piece :
+         {std::uint64_t{1}, std::uint64_t{64}, std::uint64_t{100}, total}) {
+        SearchFile streamed(path.path());
+        std::vector<float> got;
+        while (got.size() < expected.size()) {
+            const auto part = streamed.read_samples<float>(piece);
+            REQUIRE_FALSE(part.empty());
+            got.insert(got.end(), part.begin(), part.end());
+        }
+        CHECK(got == expected);
+    }
+
+    // A forward seek into a later row, then reading on across rows.
+    SearchFile streamed(path.path());
+    streamed.seek(130);
+    const auto rest    = streamed.read_samples<float>(total - 130U);
+    const auto skipped = static_cast<std::ptrdiff_t>(130U * 8U);
+    CHECK(rest ==
+          std::vector<float>(expected.begin() + skipped, expected.end()));
+}
+
+TEST_CASE("SearchFile read_raw returns stored samples that decode like "
+          "read_samples",
+          "[psrfits][raw]") {
+    using psrio::formats::psrfits::decode_raw;
+    using psrio::formats::psrfits::DecodeOptions;
+    using psrio::formats::psrfits::RawCalibration;
+    struct Case {
+        int nbits{8};
+        int signint{0};
+        double zero{0.0};
+        DecodeOptions options;
+    };
+    const std::array<Case, 7> cases{{
+        {.nbits = 8, .signint = 0, .zero = 10.0, .options = {}},
+        {.nbits = 8, .signint = 1, .zero = 0.0, .options = {}},
+        {.nbits   = 8,
+         .signint = 0,
+         .zero    = 10.0,
+         .options = {.scloffs = false, .weights = false}},
+        {.nbits   = 8,
+         .signint = 0,
+         .zero    = 10.0,
+         .options = {.scloffs = true, .weights = false}},
+        {.nbits   = 8,
+         .signint = 0,
+         .zero    = 10.0,
+         .options = {.scloffs = false, .weights = true}},
+        {.nbits = 8, .signint = 0, .zero = 10.0, .options = {.product = 2}},
+        {.nbits = 16, .signint = 0, .zero = 0.0, .options = {}},
+    }};
+    for (const auto& test : cases) {
+        CAPTURE(test.nbits, test.signint, test.options.scloffs,
+                test.options.product);
+        Geometry geo;
+        geo.nchan   = 8;
+        geo.npol    = 4;
+        geo.nsblk   = 64;
+        geo.nsub    = 5;
+        geo.nbits   = test.nbits;
+        geo.signint = test.signint;
+        geo.zero    = test.zero;
+        const TempPath path("psrio-psrfits-raw.sf");
+        std::vector<std::byte> data;
+        write_row_calibrated(path.path(), geo, data);
+
+        SearchFile direct(path.path(), test.options);
+        direct.set_prefetch(false);
+        const auto total    = direct.nsamples();
+        const auto expected = direct.read_samples<float>(total);
+
+        SearchFile reader(path.path(), test.options);
+        REQUIRE(reader.raw_supported());
+        const auto layout = reader.raw_layout();
+        const auto stride = static_cast<std::size_t>(layout.sample_bytes);
+        CHECK(stride == 32U * static_cast<std::size_t>(test.nbits / 8));
+        CHECK(layout.calibrated ==
+              (test.options.scloffs || test.options.weights));
+        CHECK(layout.sum == (test.options.product < 0));
+
+        std::vector<std::byte> raw;
+        std::vector<float> decoded;
+        std::vector<std::byte> buffer(100U * stride);
+        RawCalibration cal;
+        std::uint64_t done = 0;
+        while (true) {
+            // read_raw replaces cal on every call (no manual cal.clear()).
+            const auto got = reader.read_raw(100, buffer, cal);
+            if (got == 0U) {
+                CHECK(cal.segments.empty());
+                break;
+            }
+            CHECK(cal.nsamples() == got);
+            for (const auto& segment : cal.segments) {
+                // A segment never crosses a row.
+                const auto first = done + segment.first;
+                CHECK(first / 64U == (first + segment.count - 1U) / 64U);
+            }
+            if (!layout.calibrated) {
+                CHECK(cal.scales.empty());
+            }
+            std::vector<float> part(static_cast<std::size_t>(got) * 8U);
+            decode_raw(layout, buffer, cal, part);
+            decoded.insert(decoded.end(), part.begin(), part.end());
+            raw.insert(raw.end(), buffer.begin(),
+                       buffer.begin() +
+                           static_cast<std::ptrdiff_t>(got * stride));
+            done += got;
+        }
+        CHECK(done == total);
+        CHECK(raw == data);
+        CHECK(decoded == expected);
+    }
+}
+
+TEST_CASE("SearchFile mixes raw and decoded reads", "[psrfits][raw]") {
+    using psrio::formats::psrfits::decode_raw;
+    using psrio::formats::psrfits::RawCalibration;
+    Geometry geo;
+    geo.nchan = 8;
+    geo.npol  = 4;
+    geo.nsblk = 64;
+    geo.nsub  = 4;
+    geo.zero  = 3.0;
+    const TempPath path("psrio-psrfits-raw-mixed.sf");
+    std::vector<std::byte> data;
+    write_row_calibrated(path.path(), geo, data);
+    SearchFile direct(path.path());
+    direct.set_prefetch(false);
+    const auto expected = direct.read_samples<float>(direct.nsamples());
+
+    SearchFile reader(path.path());
+    auto got = reader.read_samples<float>(10);
+    RawCalibration cal;
+    std::vector<std::byte> buffer(std::size_t{90} * 32U);
+    REQUIRE(reader.read_raw(90, buffer, cal) == 90U);
+    CHECK(cal.segments.size() == 2U);
+    std::vector<float> part(std::size_t{90} * 8U);
+    decode_raw(reader.raw_layout(), buffer, cal, part);
+    got.insert(got.end(), part.begin(), part.end());
+    const auto rest = reader.read_samples<float>(reader.nsamples() - 100U);
+    got.insert(got.end(), rest.begin(), rest.end());
+    CHECK(got == expected);
+}
+
+TEST_CASE("SearchFile read_raw handles short last rows, little-endian 16-bit, "
+          "and fswap",
+          "[psrfits][raw]") {
+    using psrio::formats::psrfits::decode_raw;
+    using psrio::formats::psrfits::RawCalibration;
+
+    SECTION("short last row via NSTOT and TSUBINT") {
+        Geometry geo;
+        geo.nchan = 4;
+        geo.npol  = 2;
+        geo.nsblk = 16;
+        geo.nsub  = 3;
+        geo.pol   = "AABB";
+        geo.zero  = 5.0;
+        const std::vector<double> freqs{100.0, 100.5, 101.0, 101.5};
+        const std::vector<float> weights{1.0F, 0.5F, 1.0F, 0.25F};
+        std::vector<float> offsets(8, 0.25F);
+        std::vector<float> scales(8, 1.5F);
+        std::vector<std::byte> table;
+        for (int row = 0; row < geo.nsub; ++row) {
+            const int valid_samps = row == geo.nsub - 1 ? 7 : geo.nsblk;
+            const double tsub     = valid_samps * geo.tbin;
+            const double offs     = (row * geo.nsblk * geo.tbin) + (0.5 * tsub);
+            push_row_prefix(table, geo, freqs, weights, offsets, scales, tsub,
+                            offs);
+            for (int i = 0; i < geo.nsblk * geo.npol * geo.nchan; ++i) {
+                append_be(table,
+                          static_cast<std::uint8_t>(((row * 29) + i) % 251));
+            }
+        }
+        FitsFileBytes file;
+        primary_cards(file);
+        subint_header(file, geo,
+                      table.size() / static_cast<std::size_t>(geo.nsub));
+        file.raw(table);
+        file.pad_data();
+        const TempPath path("psrio-psrfits-raw-short.sf");
+        file.write(path.path());
+
+        SearchFile ref(path.path());
+        REQUIRE(ref.nsamples() == 39U);
+        const auto expected = ref.read_samples<float>(ref.nsamples());
+
+        SearchFile raw_reader(path.path());
+        REQUIRE(raw_reader.raw_supported());
+        const auto layout = raw_reader.raw_layout();
+        std::vector<std::byte> buf(
+            static_cast<std::size_t>(50U * layout.sample_bytes));
+        RawCalibration cal;
+        const auto got = raw_reader.read_raw(50, buf, cal);
+        REQUIRE(got == 39U);
+        CHECK(cal.nsamples() == 39U);
+        REQUIRE(cal.segments.size() == 3U);
+        CHECK(cal.segments[2].count == 7U);
+        std::vector<float> decoded(std::size_t{39} * 4U);
+        decode_raw(layout, buf, cal, decoded);
+        CHECK(decoded == expected);
+    }
+
+    SECTION("little-endian 16-bit raw byte column") {
+        const std::vector<double> freqs{100.0, 100.5, 101.0, 101.5};
+        const std::vector<float> weights{1.0F, 0.5F, 2.0F, 0.0F};
+        std::vector<float> offsets(8);
+        std::vector<float> scales(8);
+        for (std::size_t i = 0; i < 8U; ++i) {
+            offsets[i] = static_cast<float>(i) * 0.5F;
+            scales[i]  = 1.0F + (static_cast<float>(i) * 0.125F);
+        }
+        std::vector<std::byte> table;
+        for (int row = 0; row < 2; ++row) {
+            append_be(table, 4.0e-3);
+            append_be(table, (row + 0.5) * 4.0e-3);
+            for (const double f : freqs) {
+                append_be(table, f);
+            }
+            for (const float w : weights) {
+                append_be(table, w);
+            }
+            for (const float o : offsets) {
+                append_be(table, o);
+            }
+            for (const float s : scales) {
+                append_be(table, s);
+            }
+            for (int i = 0; i < 4 * 2 * 4; ++i) {
+                const auto val =
+                    static_cast<std::int16_t>((row * 1000) + (i * 113) - 2000);
+                const auto u16 =
+                    static_cast<unsigned>(static_cast<std::uint16_t>(val));
+                table.push_back(static_cast<std::byte>(u16 & 0xFFU));
+                table.push_back(static_cast<std::byte>((u16 >> 8U) & 0xFFU));
+            }
+        }
+        FitsFileBytes file;
+        primary_cards(file);
+        file.begin_hdu();
+        file.key("XTENSION", "'BINTABLE'");
+        file.key("BITPIX", "8");
+        file.key("NAXIS", "2");
+        file.key("NAXIS1", std::to_string(table.size() / 2U));
+        file.key("NAXIS2", "2");
+        file.key("PCOUNT", "0");
+        file.key("GCOUNT", "1");
+        file.key("TFIELDS", "7");
+        file.key("EXTNAME", "'SUBINT'");
+        file.key("TTYPE1", "'TSUBINT'");
+        file.key("TFORM1", "'1D'");
+        file.key("TTYPE2", "'OFFS_SUB'");
+        file.key("TFORM2", "'1D'");
+        file.key("TTYPE3", "'DAT_FREQ'");
+        file.key("TFORM3", "'4D'");
+        file.key("TTYPE4", "'DAT_WTS'");
+        file.key("TFORM4", "'4E'");
+        file.key("TTYPE5", "'DAT_OFFS'");
+        file.key("TFORM5", "'8E'");
+        file.key("TTYPE6", "'DAT_SCL'");
+        file.key("TFORM6", "'8E'");
+        file.key("TTYPE7", "'DATA'");
+        file.key("TFORM7", "'64B'");
+        file.key("TDIM7", "'(8,2,4)'");
+        file.key("NPOL", "2");
+        file.key("NCHAN", "4");
+        file.key("NBITS", "16");
+        file.key("NSBLK", "4");
+        file.key("TBIN", "1.0e-3");
+        file.key("POL_TYPE", "'AABB'");
+        file.end_header();
+        file.raw(table);
+        file.pad_data();
+        const TempPath path("psrio-psrfits-raw-i16le.sf");
+        file.write(path.path());
+
+        SearchFile ref(path.path());
+        const auto expected = ref.read_samples<float>(8);
+
+        SearchFile raw_reader(path.path());
+        REQUIRE(raw_reader.raw_supported());
+        const auto layout = raw_reader.raw_layout();
+        CHECK(layout.nbits == 16);
+        CHECK(layout.little_endian);
+        CHECK(layout.sample_bytes == 16U);
+        std::vector<std::byte> buf(std::size_t{8} * 16U);
+        RawCalibration cal;
+        REQUIRE(raw_reader.read_raw(8, buf, cal) == 8U);
+        std::vector<float> decoded(std::size_t{8} * 4U);
+        decode_raw(layout, buf, cal, decoded);
+        CHECK(decoded == expected);
+    }
+
+    SECTION("fswap does not alter read_raw or decode_raw stored order") {
+        Geometry geo;
+        geo.nchan = 8;
+        geo.npol  = 4;
+        geo.nsblk = 16;
+        geo.nsub  = 2;
+        geo.zero  = 4.0;
+        const TempPath path("psrio-psrfits-raw-fswap.sf");
+        std::vector<std::byte> stored;
+        write_row_calibrated(path.path(), geo, stored);
+
+        SearchFile reader(path.path());
+        reader.set_fswap(true);
+        const auto swapped_ref = reader.read_samples<float>(32);
+
+        reader.rewind();
+        REQUIRE(reader.fswap_enabled());
+        const auto layout = reader.raw_layout();
+        std::vector<std::byte> raw(
+            static_cast<std::size_t>(32U * layout.sample_bytes));
+        RawCalibration cal;
+        REQUIRE(reader.read_raw(32, raw, cal) == 32U);
+        CHECK(raw == stored);
+        std::vector<float> decoded(std::size_t{32} * 8U);
+        decode_raw(layout, raw, cal, decoded);
+        psrio::reverse_unpacked_channels(std::span<float>(decoded), 32U, 8U,
+                                         1U);
+        CHECK(decoded == swapped_ref);
+    }
+}
+
+TEST_CASE("SearchFile read_raw rejects unsupported layouts and decode_raw "
+          "validates inputs",
+          "[psrfits][raw]") {
+    using psrio::formats::psrfits::decode_raw;
+    using psrio::formats::psrfits::RawCalibration;
+    using psrio::formats::psrfits::RawLayout;
+    using psrio::formats::psrfits::RawSegment;
+
+    SECTION("4-bit file is not raw_supported") {
+        Geometry geo;
+        geo.nchan = 8;
+        geo.npol  = 1;
+        geo.nbits = 4;
+        geo.nsblk = 4;
+        geo.nsub  = 1;
+        geo.pol   = "INTEN";
+        std::vector<std::byte> table;
+        push_row_prefix(table, geo, std::vector<double>{1, 2, 3, 4, 5, 6, 7, 8},
+                        std::vector<float>(8, 1.0F),
+                        std::vector<float>(8, 0.0F),
+                        std::vector<float>(8, 1.0F), 4.0e-3, 2.0e-3);
+        table.resize(table.size() + 16U, std::byte{0x12});
+        FitsFileBytes file;
+        primary_cards(file);
+        subint_header(file, geo, table.size(), "'(4,1,4)'");
+        file.raw(table);
+        file.pad_data();
+        const TempPath path("psrio-psrfits-raw-4bit.sf");
+        file.write(path.path());
+
+        SearchFile reader(path.path());
+        CHECK_FALSE(reader.raw_supported());
+        RawCalibration cal;
+        std::vector<std::byte> buf(64);
+        CHECK_THROWS_AS(reader.read_raw(1, buf, cal), psrio::ValidationError);
+        CHECK_THROWS_AS(reader.read_raw(0, buf, cal), psrio::ValidationError);
+    }
+
+    SECTION("non-time-major 8-bit TDIM is not raw_supported") {
+        Geometry geo;
+        geo.nchan = 4;
+        geo.npol  = 1;
+        geo.nbits = 8;
+        geo.nsblk = 2;
+        geo.nsub  = 1;
+        geo.pol   = "INTEN";
+        std::vector<std::byte> table;
+        push_row_prefix(table, geo, std::vector<double>{1, 2, 3, 4},
+                        std::vector<float>(4, 1.0F),
+                        std::vector<float>(4, 0.0F),
+                        std::vector<float>(4, 1.0F), 2.0e-3, 1.0e-3);
+        table.resize(table.size() + 8U, std::byte{7});
+        FitsFileBytes file;
+        primary_cards(file);
+        subint_header(file, geo, table.size(), "'(2,1,4)'");
+        file.raw(table);
+        file.pad_data();
+        const TempPath path("psrio-psrfits-raw-chanmajor.sf");
+        file.write(path.path());
+
+        SearchFile reader(path.path());
+        CHECK_FALSE(reader.raw_supported());
+        RawCalibration cal;
+        std::vector<std::byte> buf(16);
+        CHECK_THROWS_AS(reader.read_raw(1, buf, cal), psrio::ValidationError);
+    }
+
+    SECTION("decode_raw rejects invalid layouts and out-of-bounds segments") {
+        RawLayout good{
+            .nchan        = 4,
+            .npol         = 2,
+            .nbits        = 8,
+            .sample_bytes = 8,
+            .pol0         = 0,
+            .sum          = true,
+            .calibrated   = false,
+        };
+        std::vector<std::byte> raw(16);
+        std::vector<float> out(8);
+        RawCalibration cal;
+        cal.segments.push_back(RawSegment{.first = 0, .count = 2});
+
+        auto bad_bits  = good;
+        bad_bits.nbits = 4;
+        CHECK_THROWS_AS(decode_raw(bad_bits, raw, cal, out),
+                        psrio::ValidationError);
+
+        auto bad_stride         = good;
+        bad_stride.sample_bytes = 7;
+        CHECK_THROWS_AS(decode_raw(bad_stride, raw, cal, out),
+                        psrio::ValidationError);
+
+        auto bad_pol = good;
+        bad_pol.pol0 = 1;
+        bad_pol.sum  = true;
+        CHECK_THROWS_AS(decode_raw(bad_pol, raw, cal, out),
+                        psrio::ValidationError);
+
+        auto wrap_pol = good;
+        wrap_pol.pol0 = std::numeric_limits<std::uint64_t>::max();
+        wrap_pol.sum  = true;
+        CHECK_THROWS_AS(decode_raw(wrap_pol, raw, cal, out),
+                        psrio::ValidationError);
+
+        // Earlier segment exceeds buffer even though segments.back() fits.
+        RawCalibration oob_cal;
+        oob_cal.segments.push_back(RawSegment{.first = 10, .count = 1});
+        oob_cal.segments.push_back(RawSegment{.first = 0, .count = 1});
+        CHECK_THROWS_AS(decode_raw(good, raw, oob_cal, out),
+                        psrio::ValidationError);
+
+        // Overflowing segment range.
+        RawCalibration overflow_cal;
+        overflow_cal.segments.push_back(RawSegment{
+            .first = std::numeric_limits<std::uint64_t>::max() - 1U,
+            .count = 5,
+        });
+        CHECK_THROWS_AS(decode_raw(good, raw, overflow_cal, out),
+                        psrio::ValidationError);
+
+        // Missing calibration arrays when calibrated == true.
+        auto cal_layout       = good;
+        cal_layout.calibrated = true;
+        CHECK_THROWS_AS(decode_raw(cal_layout, raw, cal, out),
+                        psrio::ValidationError);
+    }
 }
 
 TEST_CASE("SearchFile decode options select products and calibration",

@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.7.5] - 2026-12-07
+
+- **PSRFITS raw reads**:
+  - `SearchFile`/`SearchStream::read_raw()` copy stored time-major 8 and 16-bit samples, undecoded, into a caller buffer (pinned memory works), with per-row calibration in `RawCalibration`.
+  - `raw_supported()` and `raw_layout()` (`RawLayout`) say whether and how a block decodes; other layouts fall back to `read_samples()`.
+  - `decode_raw()` is the CPU reference decoder, sharing the per-sample code of `read_samples()`.
+  - `SearchStream` checks every file's layout up front (eager) or when `read_raw()` reaches it (lazy), and rolls back on error.
+- **PSRFITS I/O**: forward reads take each row's `DAT_WTS`/`DAT_OFFS`/`DAT_SCL` from the read-ahead stream instead of a separate read. Calibrated EDD reads on BeeGFS go from 0.61–0.63 to 0.93–0.95 GB/s on four cores, byte-identical. Fixes `prefetch_start()` discarding read-ahead mid-row.
+- **BlockSource**: `target<R>()` returns the wrapped reader (as `std::function::target`) to reach format fast paths such as `SearchStream::read_raw()`.
+- **Docs**: `docs/cutout.md` and `docs/installation.md`; shorter `README.md`.
+
 ## [0.7.0] - 2026-12-03
 
 - **CLI**: `cutout` writes one burst-centred PSRCHIVE fold-mode archive from search-mode PSRFITS, replacing `dspsr -s -c T -T T -b -D [-K] -scloffs`. Stored data and headers match dspsr byte for byte on Parkes UWL, with and without `-K`. Reads 1, 2, 4, 8, and 16-bit data, stitches frequency sub-bands into one archive, and adds `--cont` and `--max-memory`.

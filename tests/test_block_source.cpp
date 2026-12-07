@@ -254,3 +254,23 @@ TEST_CASE("open_block_source opens SIGPROC filterbanks", "[block][open]") {
     CHECK_THROWS_AS(psrio::open_block_source(disguised.path()),
                     psrio::FormatError);
 }
+
+TEST_CASE("BlockSource::target unwraps the stored reader type", "[block]") {
+    auto bytes = psrio::test::minimal_filterbank(4, 8);
+    for (std::uint8_t value = 1; value <= 8; ++value) {
+        bytes.u8(value);
+    }
+    const TempFile file(bytes.out);
+    psrio::BlockSource source{FilterbankReader(file.path())};
+
+    CHECK(source.target<FilterbankReader>() != nullptr);
+    CHECK(source.target<psrio::MemoryBlock>() == nullptr);
+    const auto& const_ref = source;
+    CHECK(const_ref.target<FilterbankReader>() != nullptr);
+    CHECK(const_ref.target<psrio::MemoryBlock>() == nullptr);
+
+    auto moved = std::move(source);
+    CHECK(moved.target<FilterbankReader>() != nullptr);
+    // NOLINTNEXTLINE(bugprone-use-after-move,hicpp-invalid-access-moved)
+    CHECK(source.target<FilterbankReader>() == nullptr);
+}

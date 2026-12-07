@@ -29,7 +29,7 @@
 namespace psrio {
 
 /// @return Semantic version string matching the CMake project version.
-constexpr std::string_view version() noexcept { return "0.7.0"; }
+constexpr std::string_view version() noexcept { return "0.7.5"; }
 
 // Main convenient public types
 using formats::dada::DadaReader;

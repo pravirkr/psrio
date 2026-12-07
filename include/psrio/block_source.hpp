@@ -112,6 +112,19 @@ public:
     BlockSource& operator=(BlockSource&&) noexcept = default;
     ~BlockSource()                                 = default;
 
+    /// Pointer to the wrapped concrete reader when it has type @p R, or
+    /// `nullptr` otherwise (mirrors `std::function::target`).
+    template <concepts::BlockReader R> [[nodiscard]] R* target() noexcept {
+        auto* model = dynamic_cast<Model<R>*>(m_impl.get());
+        return model != nullptr ? &model->m_reader : nullptr;
+    }
+
+    template <concepts::BlockReader R>
+    [[nodiscard]] const R* target() const noexcept {
+        const auto* model = dynamic_cast<const Model<R>*>(m_impl.get());
+        return model != nullptr ? &model->m_reader : nullptr;
+    }
+
     [[nodiscard]] std::uint64_t nchans() const { return impl().nchans(); }
     [[nodiscard]] std::uint64_t nifs() const { return impl().nifs(); }
     [[nodiscard]] int nbits() const { return impl().nbits(); }

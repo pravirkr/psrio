@@ -2,6 +2,7 @@
 #include "psrio/block_source.hpp"
 #include "psrio/common/types.hpp"
 #include "psrio/detail/contiguity.hpp"
+#include "psrio/detail/exceptions.hpp"
 #include "psrio/formats/psrfits.hpp"
 #include "psrio/formats/sigproc.hpp"
 #include "psrio/open.hpp"
@@ -286,6 +287,257 @@ TEST_CASE("SearchStream reads across the file boundary", "[psrfits][stream]") {
     stream.set_fswap(false);
     CHECK(stream.read_samples<float>(2) ==
           std::vector<float>{10.0F, 20.0F, 30.0F, 40.0F});
+}
+
+TEST_CASE("SearchStream reads raw samples across the file boundary",
+          "[psrfits][stream][raw]") {
+    using psrio::formats::psrfits::decode_raw;
+    using psrio::formats::psrfits::RawCalibration;
+    const TempPath first("raw_a.sf");
+    const TempPath second("raw_b.sf");
+    constexpr std::array<std::uint8_t, 4> kLeft  = {10, 20, 30, 40};
+    constexpr std::array<std::uint8_t, 4> kRight = {50, 60, 70, 80};
+    write_search(first.path(), 0.0, 0, "Join", kLeft);
+    write_search(second.path(), 2.0, 1, "Join", kRight);
+    const std::array<std::filesystem::path, 2> paths = {first.path(),
+                                                        second.path()};
+
+    SearchStream stream(paths);
+    REQUIRE(stream.raw_supported());
+    const auto layout = stream.raw_layout();
+    CHECK(layout.sample_bytes == 2U);
+    CHECK_FALSE(layout.sum);
+    stream.seek(1);
+    RawCalibration cal;
+    std::vector<std::byte> raw(6);
+    REQUIRE(stream.read_raw(3, raw, cal) == 3U);
+    CHECK(raw == std::vector<std::byte>{std::byte{30}, std::byte{40},
+                                        std::byte{50}, std::byte{60},
+                                        std::byte{70}, std::byte{80}});
+    // One segment per file row: sample 1 of the first file, then the second.
+    REQUIRE(cal.segments.size() == 2U);
+    CHECK(cal.segments[1].first == 1U);
+    CHECK(cal.segments[1].count == 2U);
+    std::vector<float> got(6);
+    decode_raw(layout, raw, cal, got);
+    SearchStream reference(paths);
+    reference.seek(1);
+    CHECK(got == reference.read_samples<float>(3));
+    // Read again without clearing cal: cal is replaced, and at EOF it is empty.
+    CHECK(stream.read_raw(1, raw, cal) == 0U);
+    CHECK(cal.segments.empty());
+
+    // BlockSource::target unwraps SearchStream cleanly for callers.
+    psrio::BlockSource wrapped{SearchStream(paths)};
+    auto* unwrapped = wrapped.target<SearchStream>();
+    REQUIRE(unwrapped != nullptr);
+    CHECK(unwrapped->raw_supported());
+    CHECK(unwrapped->raw_layout() == layout);
+}
+
+TEST_CASE("SearchStream raw reads handle lazy mode and mismatched layouts",
+          "[psrfits][stream][raw]") {
+    using psrio::formats::psrfits::decode_raw;
+    using psrio::formats::psrfits::DecodeOptions;
+    using psrio::formats::psrfits::RawCalibration;
+
+    const auto write_custom =
+        [](const std::filesystem::path& path, double stt_offs,
+           std::int64_t nsuboffs, double zero_off, int signint, int nbits,
+           std::string_view tdim, std::span<const std::uint8_t> data) {
+            constexpr int kNchan = 4;
+            constexpr int kNsblk = 2;
+            const std::size_t data_bytes =
+                (static_cast<std::size_t>(kNchan * kNsblk) *
+                 static_cast<std::size_t>(nbits)) /
+                8U;
+            REQUIRE(data.size() == data_bytes);
+            FitsFileBytes file;
+            file.begin_hdu();
+            file.key("SIMPLE", "T");
+            file.key("BITPIX", "8");
+            file.key("NAXIS", "0");
+            file.key("EXTEND", "T");
+            file.key("FITSTYPE", "'PSRFITS'");
+            file.key("OBS_MODE", "'SEARCH'");
+            file.key("TELESCOP", "'Parkes'");
+            file.key("SRC_NAME", "'RawStream'");
+            file.key("STT_IMJD", "50000");
+            file.key("STT_SMJD", "0");
+            file.key("STT_OFFS", std::to_string(stt_offs));
+            file.key("IBEAM", "1");
+            file.end_header();
+
+            std::vector<std::byte> row;
+            append_be(row, 2.0);
+            append_be(row, 1.0);
+            for (int c = 0; c < kNchan; ++c) {
+                append_be(row, 1400.0 - static_cast<double>(c));
+            }
+            for (int c = 0; c < kNchan; ++c) {
+                append_be(row, 1.0F);
+            }
+            for (int c = 0; c < kNchan; ++c) {
+                append_be(row, 0.0F);
+            }
+            for (int c = 0; c < kNchan; ++c) {
+                append_be(row, 1.0F);
+            }
+            for (const auto b : data) {
+                append_be(row, b);
+            }
+
+            file.begin_hdu();
+            file.key("XTENSION", "'BINTABLE'");
+            file.key("BITPIX", "8");
+            file.key("NAXIS", "2");
+            file.key("NAXIS1", std::to_string(row.size()));
+            file.key("NAXIS2", "1");
+            file.key("PCOUNT", "0");
+            file.key("GCOUNT", "1");
+            file.key("TFIELDS", "7");
+            file.key("EXTNAME", "'SUBINT'");
+            file.key("TTYPE1", "'TSUBINT'");
+            file.key("TFORM1", "'1D'");
+            file.key("TTYPE2", "'OFFS_SUB'");
+            file.key("TFORM2", "'1D'");
+            file.key("TTYPE3", "'DAT_FREQ'");
+            file.key("TFORM3", "'4D'");
+            file.key("TTYPE4", "'DAT_WTS'");
+            file.key("TFORM4", "'4E'");
+            file.key("TTYPE5", "'DAT_OFFS'");
+            file.key("TFORM5", "'4E'");
+            file.key("TTYPE6", "'DAT_SCL'");
+            file.key("TFORM6", "'4E'");
+            file.key("TTYPE7", "'DATA'");
+            file.key("TFORM7", std::to_string(data_bytes) + "B");
+            if (!tdim.empty()) {
+                file.key("TDIM7", tdim);
+            }
+            file.key("NPOL", "1");
+            file.key("NCHAN", "4");
+            file.key("NBITS", std::to_string(nbits));
+            file.key("NSBLK", "2");
+            file.key("TBIN", "1.0");
+            file.key("POL_TYPE", "'INTEN'");
+            file.key("ZERO_OFF", std::to_string(zero_off));
+            file.key("SIGNINT", std::to_string(signint));
+            file.key("NSUBOFFS", std::to_string(nsuboffs));
+            file.end_header();
+            file.raw(row);
+            file.pad_data();
+            file.write(path);
+        };
+
+    constexpr std::array<std::uint8_t, 8> kA = {10, 20, 30, 40, 50, 60, 70, 80};
+    constexpr std::array<std::uint8_t, 8> kB = {11, 21, 31, 41, 51, 61, 71, 81};
+
+    SECTION("lazy multi-file stream reads raw across boundary") {
+        const TempPath first("raw_lazy_a.sf");
+        const TempPath second("raw_lazy_b.sf");
+        write_custom(first.path(), 0.0, 0, 2.0, 0, 8, "'(4,1,2)'", kA);
+        write_custom(second.path(), 2.0, 1, 2.0, 0, 8, "'(4,1,2)'", kB);
+        const std::array<std::filesystem::path, 2> paths = {first.path(),
+                                                            second.path()};
+
+        SearchStream stream(paths, DecodeOptions{}, {}, false, true);
+        REQUIRE(stream.raw_supported());
+        const auto layout = stream.raw_layout();
+        std::vector<std::byte> raw(16);
+        RawCalibration cal;
+        REQUIRE(stream.read_raw(4, raw, cal) == 4U);
+        REQUIRE(cal.segments.size() == 2U);
+        std::vector<float> got(16);
+        decode_raw(layout, raw, cal, got);
+        SearchStream ref(paths);
+        CHECK(got == ref.read_samples<float>(4));
+    }
+
+    SECTION("eager stream reports raw_supported false on ZERO_OFF or TDIM "
+            "mismatch") {
+        const TempPath first("raw_mm_a.sf");
+        const TempPath diff_zero("raw_mm_zero.sf");
+        const TempPath diff_tdim("raw_mm_tdim.sf");
+        write_custom(first.path(), 0.0, 0, 0.0, 0, 8, "'(4,1,2)'", kA);
+        write_custom(diff_zero.path(), 2.0, 1, 5.0, 0, 8, "'(4,1,2)'", kB);
+        write_custom(diff_tdim.path(), 2.0, 1, 0.0, 0, 8, "'(2,1,4)'", kB);
+
+        for (const auto& second_path : {diff_zero.path(), diff_tdim.path()}) {
+            const std::array<std::filesystem::path, 2> paths = {first.path(),
+                                                                second_path};
+            SearchStream stream(paths);
+            CHECK_FALSE(stream.raw_supported());
+            std::vector<std::byte> raw(16);
+            RawCalibration cal;
+            CHECK_THROWS_AS(stream.read_raw(4, raw, cal), psrio::FormatError);
+            // Even after seeking directly into file 1, read_raw still refuses.
+            stream.seek(2);
+            CHECK_THROWS_AS(stream.read_raw(2, raw, cal), psrio::FormatError);
+            // Host decoded fallback still works cleanly.
+            stream.rewind();
+            CHECK(stream.read_samples<float>(4).size() == 16U);
+        }
+    }
+
+    SECTION(
+        "lazy stream throws FormatError on mismatch and rolls back cleanly") {
+        const TempPath first("raw_lazy_mm_a.sf");
+        const TempPath diff_tdim("raw_lazy_mm_tdim.sf");
+        write_custom(first.path(), 0.0, 0, 0.0, 0, 8, "'(4,1,2)'", kA);
+        write_custom(diff_tdim.path(), 2.0, 1, 0.0, 0, 8, "'(2,1,4)'", kB);
+        const std::array<std::filesystem::path, 2> paths = {first.path(),
+                                                            diff_tdim.path()};
+
+        SearchStream stream(paths, DecodeOptions{}, {}, false, true);
+        REQUIRE(stream.raw_supported());
+        stream.seek(1);
+        std::vector<std::byte> raw(12);
+        RawCalibration cal;
+        CHECK_THROWS_AS(stream.read_raw(3, raw, cal), psrio::FormatError);
+        CHECK(cal.segments.empty());
+        CHECK(stream.tell() == 1U);
+        // The mismatch latches, as on an eager stream.
+        CHECK_FALSE(stream.raw_supported());
+        CHECK_THROWS_AS(stream.read_raw(0, raw, cal), psrio::FormatError);
+        // Fallback read_samples after rolled-back lazy error matches reference.
+        SearchStream ref(paths);
+        ref.seek(1);
+        CHECK(stream.read_samples<float>(3) == ref.read_samples<float>(3));
+    }
+
+    SECTION("4-bit stream rejects read_raw including zero count") {
+        constexpr std::array<std::uint8_t, 4> kPacked = {0x12, 0x34, 0x56,
+                                                         0x78};
+        const TempPath first("raw_4bit_stream.sf");
+        write_custom(first.path(), 0.0, 0, 0.0, 0, 4, "'(2,1,2)'", kPacked);
+        const std::array<std::filesystem::path, 1> paths = {first.path()};
+        SearchStream stream(paths);
+        CHECK_FALSE(stream.raw_supported());
+        std::vector<std::byte> raw(8);
+        RawCalibration cal;
+        CHECK_THROWS_AS(stream.read_raw(0, raw, cal), psrio::ValidationError);
+        CHECK_THROWS_AS(stream.read_raw(1, raw, cal), psrio::ValidationError);
+    }
+
+    SECTION("SearchStream handles non-NSBLK chunks without losing read-ahead") {
+        const TempPath first("raw_chunk_a.sf");
+        const TempPath second("raw_chunk_b.sf");
+        write_custom(first.path(), 0.0, 0, 1.0, 0, 8, "'(4,1,2)'", kA);
+        write_custom(second.path(), 2.0, 1, 1.0, 0, 8, "'(4,1,2)'", kB);
+        const std::array<std::filesystem::path, 2> paths = {first.path(),
+                                                            second.path()};
+        SearchStream ref(paths);
+        const auto expected = ref.read_samples<float>(4);
+
+        SearchStream stream(paths);
+        std::vector<float> got;
+        while (got.size() < expected.size()) {
+            const auto part = stream.read_samples<float>(1);
+            REQUIRE(part.size() == 4U);
+            got.insert(got.end(), part.begin(), part.end());
+        }
+        CHECK(got == expected);
+    }
 }
 
 TEST_CASE("SearchStream rejects a gap, a header change, and a bad NSUBOFFS",
