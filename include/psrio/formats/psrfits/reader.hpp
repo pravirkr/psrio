@@ -1848,7 +1848,9 @@ inline void SearchFile::decode_run(const std::byte* cell,
     };
     if (m_input_nbits == 8 && m_layout.fast) {
         const bool calibrated = m_options.scloffs || m_options.weights;
-        const auto run_u8     = [&]<bool Signed, bool Sum> {
+        // nvcc 12.4 misparses a template lambda without the ().
+        // NOLINTNEXTLINE(readability-redundant-lambda-parameter-list)
+        const auto run_u8 = [&]<bool Signed, bool Sum>() {
             if (calibrated) {
                 run([this](const std::byte* bytes, std::uint64_t sample,
                            std::span<float> out) {
@@ -2303,7 +2305,9 @@ inline void decode_raw(const RawLayout& layout,
             const auto* raw0 = reinterpret_cast<const std::uint8_t*>(first);
             const auto* raw1 = reinterpret_cast<const std::uint8_t*>(second);
             // NOLINTEND(cppcoreguidelines-pro-type-reinterpret-cast)
-            const auto run = [&]<bool Signed, bool Sum> {
+            // nvcc 12.4 misparses a template lambda without the ().
+            // NOLINTNEXTLINE(readability-redundant-lambda-parameter-list)
+            const auto run = [&]<bool Signed, bool Sum>() {
                 if (layout.calibrated) {
                     detail::decode_u8_row<Signed, Sum, true>(raw0, raw1, row,
                                                              nchan, out);

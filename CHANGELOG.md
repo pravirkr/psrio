@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.7.6] - 2026-12-28
+
+- **CUDA**: the headers compile with nvcc 12.4, which rejects `std::to_array` of a type holding a `std::string_view` and template lambdas without a parameter list.
+
 ## [0.7.5] - 2026-12-07
 
 - **PSRFITS raw reads**:

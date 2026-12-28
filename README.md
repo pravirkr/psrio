@@ -26,7 +26,7 @@ A high-performance, header-only C++20 library for reading, parsing, and streamin
 CPMAddPackage(
   NAME psrio
   GITHUB_REPOSITORY pravirkr/psrio
-  GIT_TAG v0.7.5
+  GIT_TAG v0.7.6
 )
 
 target_link_libraries(my_target PRIVATE psrio::psrio)

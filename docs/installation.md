@@ -30,7 +30,7 @@
 CPMAddPackage(
   NAME psrio
   GITHUB_REPOSITORY pravirkr/psrio
-  GIT_TAG v0.7.5  # Or a specific tag/branch/commit
+  GIT_TAG v0.7.6  # Or a specific tag/branch/commit
 )
 
 target_link_libraries(my_target PRIVATE psrio::psrio)
@@ -46,7 +46,7 @@ include(FetchContent)
 FetchContent_Declare(
   psrio
   GIT_REPOSITORY https://github.com/pravirkr/psrio.git
-  GIT_TAG v0.7.5  # Or a specific tag/branch/commit
+  GIT_TAG v0.7.6  # Or a specific tag/branch/commit
 )
 
 FetchContent_MakeAvailable(psrio)

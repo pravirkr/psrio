@@ -96,7 +96,7 @@ jobs:
           set -euo pipefail
           sudo apt update
           sudo apt install -y --no-install-recommends \
-            build-essential cmake ninja-build ccache git wget lsb-release \
+            build-essential cmake ninja-build git wget lsb-release \
             gnupg software-properties-common python3-dev python3-pip \
             libhdf5-dev libfftw3-dev
           wget -qO llvm.sh https://apt.llvm.org/llvm.sh
@@ -124,24 +124,17 @@ jobs:
       - name: Warm pre-commit hook environments
         run: pre-commit install-hooks
 
-      # The build runs alongside the prebuild lint, and clang-tidy waits for it.
-      # ccache keeps it from being rebuilt from scratch on every run.
-      - name: Cache ccache object store
-        uses: hendrikmuhs/ccache-action@v1.2.25
-        with:
-          key: lint-clang-${{ env.LLVM_VERSION }}
-          max-size: 500M
-
+      # clang-tidy needs only the compile database and the sources fetched here,
+      # so this job never builds. The C++ test jobs compile and link everything.
       - name: Configure CMake
         env:
           CC: clang-23
           CXX: clang++-23
         run: >
           cmake -B "${BUILD_DIR}" -G Ninja
-          -DCMAKE_C_COMPILER_LAUNCHER=ccache
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
           -DPSRIO_BUILD_TESTS=ON
           -DPSRIO_BUILD_APPLICATIONS=ON
           -DDMT_CPU_ARCH=x86-64-v3
@@ -150,10 +143,10 @@ jobs:
           -DPSRIO_WITH_PSRDADA=ON
           -DPSRIO_ENABLE_COVERAGE=OFF
 
-      - name: Build and static analysis
+      - name: Static analysis
         env:
           # The C++ test jobs already compile every public header standalone
-          # with -Werror, and this job's build compiles psrio_header_checks.
+          # with -Werror.
           SKIP_COMPILE: "1"
         run: scripts/ci_lint_job.sh
 

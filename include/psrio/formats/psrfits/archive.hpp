@@ -182,7 +182,7 @@ primary_key(std::string_view key, KeyKind kind, std::string_view comment) {
 /// Primary keywords of a PSRFITS fold-mode archive, after SIMPLE..EXTEND,
 /// in the order PSRCHIVE writes them so headers can be compared card by
 /// card.
-inline constexpr auto kPrimaryKeys = std::to_array<PrimaryKey>({
+inline constexpr std::array<PrimaryKey, 47> kPrimaryKeys{
     primary_key("OBSERVER", KeyKind::kString, "Observer"),
     primary_key("PROJID", KeyKind::kString, "Project"),
     primary_key("TELESCOP", KeyKind::kString, "Telescope"),
@@ -236,7 +236,7 @@ inline constexpr auto kPrimaryKeys = std::to_array<PrimaryKey>({
     primary_key("CAL_DCYC", KeyKind::kStar, "Noise diode duty cycle"),
     primary_key("CAL_PHS", KeyKind::kStar, "Noise diode phase at start"),
     primary_key("CAL_NPHS", KeyKind::kStar, "Noise diode states per cycle"),
-});
+};
 
 /// Reformat a sexagesimal angle string with three decimal places in the
 /// last field (the precision PSRCHIVE stores). Returns @p text unchanged

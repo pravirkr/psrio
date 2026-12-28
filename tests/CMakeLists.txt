@@ -102,6 +102,35 @@ target_link_libraries(
 )
 add_dependencies(${TARGET_TESTS} psrio_header_checks)
 
+# One translation unit with every enabled public header, for clang-tidy: it
+# reports what the per-header units above would, without parsing the shared
+# headers again for each. It is in the compile database but never built.
+set(PSRIO_ALL_HEADERS ${PSRIO_PUBLIC_HEADERS})
+set(PSRIO_ALL_HEADERS_LIBS ${PROJECT_NAME}::${PROJECT_NAME})
+if(PSRIO_WITH_HDF5)
+  list(APPEND PSRIO_ALL_HEADERS psrio/formats/fbh5.hpp)
+  list(APPEND PSRIO_ALL_HEADERS_LIBS psrio::fbh5)
+endif()
+if(PSRIO_WITH_PSRDADA)
+  list(APPEND PSRIO_ALL_HEADERS psrio/formats/psrdada.hpp)
+  list(APPEND PSRIO_ALL_HEADERS_LIBS psrio::psrdada)
+endif()
+list(SORT PSRIO_ALL_HEADERS)
+set(_all_headers_content "")
+foreach(header IN LISTS PSRIO_ALL_HEADERS)
+  string(APPEND _all_headers_content "#include \"${header}\" // IWYU pragma: associated\n")
+endforeach()
+set(_all_headers_src "${CMAKE_CURRENT_BINARY_DIR}/all_headers/all_headers.cpp")
+file(
+  GENERATE
+  OUTPUT "${_all_headers_src}"
+  CONTENT "${_all_headers_content}"
+)
+add_library(psrio_all_headers OBJECT EXCLUDE_FROM_ALL ${_all_headers_src})
+target_link_libraries(
+  psrio_all_headers PRIVATE ${PSRIO_ALL_HEADERS_LIBS} psrio_developer_flags
+)
+
 if(PSRIO_WITH_HDF5)
   set(_fbh5_check_src "${PSRIO_HEADER_CHECK_DIR}/psrio_formats_fbh5_hpp.cpp")
   file(
