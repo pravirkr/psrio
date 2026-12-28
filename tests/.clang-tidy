@@ -6,9 +6,12 @@
 #                                            Catch2 bodies is ~90% of the
 #                                            tidy time (23 s -> 2 s per
 #                                            file); the library headers keep
-#                                            it through header_checks, which
+#                                            it through all_headers.cpp, which
 #                                            build-ci-tidy/ generates outside
 #                                            this directory
+#   bugprone-exception-escape                ~40% of the time on the largest
+#                                            files; kept for the library
+#                                            headers the same way
 #   bugprone-throwing-static-initialization  file-scope test tables
 #   bugprone-unchecked-optional-access       REQUIRE(opt) precedes the access
 #   concurrency-mt-unsafe                    setenv/system in serial tests
@@ -18,6 +21,7 @@
 #   readability-function-cognitive-complexity  Catch2 macros inflate it
 InheritParentConfig: true
 Checks: >
+  -bugprone-exception-escape,
   -bugprone-random-generator-seed,
   -bugprone-throwing-static-initialization,
   -bugprone-unchecked-optional-access,

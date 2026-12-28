@@ -3,7 +3,7 @@
 #
 # PHASE:
 #   prebuild  — architecture + pre-commit (no compile DB)
-#   postbuild — clang-tidy (needs BUILD_DIR)
+#   postbuild — clang-tidy (needs BUILD_DIR configured, not built)
 #   all       — default; run everything sequentially
 #
 # CI_AGGREGATE=1: prebuild/postbuild record failures and only exit non-zero on
@@ -94,11 +94,13 @@ run_prebuild() {
 }
 
 run_postbuild() {
+    # all_headers.cpp includes every public header, so the one-line units in
+    # header_checks/ are not analysed again.
     run_step "clang-tidy (compile database targets)" \
         "$RUN_CLANG_TIDY" -quiet -p "$BUILD_DIR" \
         -clang-tidy-binary "$CLANG_TIDY" \
         -warnings-as-errors='*' -j "$(ncpu)" \
-        "(^|/)(header_checks|applications|tests)/"
+        "(^|/)(all_headers|applications|tests)/[^/]+\.cpp$"
 
     # Also run misc-include-cleaner directly on each public header as main file
     # (misc-include-cleaner only inspects main files, not included headers).
@@ -107,6 +109,7 @@ run_postbuild() {
             set -uo pipefail
             clang_tidy=$1
             build_dir=$2
+            jobs=$3
             extra_inc=()
             for cand in \
                 "$build_dir/_deps/fmt-src/include" \
@@ -124,8 +127,7 @@ run_postbuild() {
             if command -v xcrun >/dev/null 2>&1; then
                 sdk_flags+=("-isysroot" "$(xcrun --show-sdk-path)")
             fi
-            rc=0
-            pids=()
+            headers=()
             for h in $(find include/psrio -name "*.hpp" | sort); do
                 if [[ "$h" == "include/psrio/formats/psrdada.hpp" ]]; then
                     has_dada=0
@@ -134,19 +136,15 @@ run_postbuild() {
                     done
                     [[ $has_dada -eq 0 ]] && continue
                 fi
+                headers+=("$h")
+            done
+            # One process per core: starting them all at once is far slower.
+            printf "%s\n" "${headers[@]}" | xargs -P "$jobs" -I "{}" \
                 "$clang_tidy" -quiet -checks="-*,misc-include-cleaner" \
-                    -warnings-as-errors="*" "$h" -- \
-                    -xc++ -std=c++20 -Wno-pragma-once-outside-header -DFMT_HEADER_ONLY \
-                    -Iinclude ${extra_inc[@]+"${extra_inc[@]}"} ${sdk_flags[@]+"${sdk_flags[@]}"} &
-                pids+=($!)
-            done
-            for pid in "${pids[@]}"; do
-                if ! wait "$pid"; then
-                    rc=1
-                fi
-            done
-            exit $rc
-        ' _ "$CLANG_TIDY" "$BUILD_DIR"
+                -warnings-as-errors="*" "{}" -- \
+                -xc++ -std=c++20 -Wno-pragma-once-outside-header -DFMT_HEADER_ONLY \
+                -Iinclude ${extra_inc[@]+"${extra_inc[@]}"} ${sdk_flags[@]+"${sdk_flags[@]}"}
+        ' _ "$CLANG_TIDY" "$BUILD_DIR" "$(ncpu)"
 }
 
 print_summary() {

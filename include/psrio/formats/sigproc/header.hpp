@@ -37,34 +37,38 @@ struct NameId {
 };
 
 /// Telescope ids recognized in pulsar and FRB archives.
-inline constexpr std::array<NameId, 22> kTelescopes{{
-    {.id = 0, .name = "Fake"},       {.id = 1, .name = "Arecibo"},
-    {.id = 2, .name = "Ooty"},       {.id = 3, .name = "Nancay"},
-    {.id = 4, .name = "Parkes"},     {.id = 5, .name = "Jodrell"},
-    {.id = 6, .name = "GBT"},        {.id = 7, .name = "GMRT"},
-    {.id = 8, .name = "Effelsberg"}, {.id = 9, .name = "Effelsberg LOFAR"},
-    {.id = 10, .name = "SRT"},       {.id = 11, .name = "LOFAR"},
-    {.id = 12, .name = "VLA"},       {.id = 20, .name = "CHIME"},
-    {.id = 21, .name = "FAST"},      {.id = 30, .name = "MWA"},
-    {.id = 40, .name = "NC"},        {.id = 41, .name = "NGNC"},
-    {.id = 64, .name = "MeerKAT"},   {.id = 65, .name = "KAT-7"},
-    {.id = 82, .name = "eMerlin"},   {.id = 1916, .name = "I-LOFAR"},
-}};
+inline constexpr std::array<NameId, 22> kTelescopes{
+    {
+        {.id = 0, .name = "Fake"},       {.id = 1, .name = "Arecibo"},
+        {.id = 2, .name = "Ooty"},       {.id = 3, .name = "Nancay"},
+        {.id = 4, .name = "Parkes"},     {.id = 5, .name = "Jodrell"},
+        {.id = 6, .name = "GBT"},        {.id = 7, .name = "GMRT"},
+        {.id = 8, .name = "Effelsberg"}, {.id = 9, .name = "Effelsberg LOFAR"},
+        {.id = 10, .name = "SRT"},       {.id = 11, .name = "LOFAR"},
+        {.id = 12, .name = "VLA"},       {.id = 20, .name = "CHIME"},
+        {.id = 21, .name = "FAST"},      {.id = 30, .name = "MWA"},
+        {.id = 40, .name = "NC"},        {.id = 41, .name = "NGNC"},
+        {.id = 64, .name = "MeerKAT"},   {.id = 65, .name = "KAT-7"},
+        {.id = 82, .name = "eMerlin"},   {.id = 1916, .name = "I-LOFAR"},
+    },
+};
 
 /// Backend ids. Id 10 is "BPSR"; DSPSR uses "ARTEMIS" for
 /// that id when the telescope is not Parkes.
-inline constexpr std::array<NameId, 20> kMachines{{
-    {.id = 0, .name = "FAKE"},       {.id = 1, .name = "PSPM"},
-    {.id = 2, .name = "WAPP"},       {.id = 3, .name = "AOFTM"},
-    {.id = 4, .name = "BPP"},        {.id = 5, .name = "OOTY"},
-    {.id = 6, .name = "SCAMP"},      {.id = 7, .name = "GMRTFB"},
-    {.id = 8, .name = "PULSAR2000"}, {.id = 9, .name = "PARSPEC"},
-    {.id = 10, .name = "BPSR"},      {.id = 11, .name = "COBALT"},
-    {.id = 14, .name = "GMRTNEW"},   {.id = 20, .name = "CHIME"},
-    {.id = 30, .name = "MWA-VCS"},   {.id = 31, .name = "MWAX-VCS"},
-    {.id = 32, .name = "MWAX-RTB"},  {.id = 40, .name = "ADU"},
-    {.id = 41, .name = "iTPM"},      {.id = 83, .name = "ROACH"},
-}};
+inline constexpr std::array<NameId, 20> kMachines{
+    {
+        {.id = 0, .name = "FAKE"},       {.id = 1, .name = "PSPM"},
+        {.id = 2, .name = "WAPP"},       {.id = 3, .name = "AOFTM"},
+        {.id = 4, .name = "BPP"},        {.id = 5, .name = "OOTY"},
+        {.id = 6, .name = "SCAMP"},      {.id = 7, .name = "GMRTFB"},
+        {.id = 8, .name = "PULSAR2000"}, {.id = 9, .name = "PARSPEC"},
+        {.id = 10, .name = "BPSR"},      {.id = 11, .name = "COBALT"},
+        {.id = 14, .name = "GMRTNEW"},   {.id = 20, .name = "CHIME"},
+        {.id = 30, .name = "MWA-VCS"},   {.id = 31, .name = "MWAX-VCS"},
+        {.id = 32, .name = "MWAX-RTB"},  {.id = 40, .name = "ADU"},
+        {.id = 41, .name = "iTPM"},      {.id = 83, .name = "ROACH"},
+    },
+};
 
 [[nodiscard]] inline std::string_view name_from(std::span<const NameId> table,
                                                 std::int32_t id) noexcept {
@@ -110,15 +114,17 @@ machine_id_from_name(std::string_view name) noexcept {
     return id_from(kMachines, name);
 }
 
-inline constexpr std::array<NameId, 7> kDataTypes{{
-    {.id = 0, .name = "raw data"},
-    {.id = 1, .name = "filterbank"},
-    {.id = 2, .name = "time series"},
-    {.id = 3, .name = "pulse profiles"},
-    {.id = 4, .name = "amplitude spectrum"},
-    {.id = 5, .name = "complex spectrum"},
-    {.id = 6, .name = "dedispersed subbands"},
-}};
+inline constexpr std::array<NameId, 7> kDataTypes{
+    {
+        {.id = 0, .name = "raw data"},
+        {.id = 1, .name = "filterbank"},
+        {.id = 2, .name = "time series"},
+        {.id = 3, .name = "pulse profiles"},
+        {.id = 4, .name = "amplitude spectrum"},
+        {.id = 5, .name = "complex spectrum"},
+        {.id = 6, .name = "dedispersed subbands"},
+    },
+};
 
 /// SIGPROC data_type names. Ids outside 0–6 are "unknown".
 [[nodiscard]] inline std::string_view data_type_name(std::int32_t id) noexcept {
@@ -395,7 +401,7 @@ private:
 
 namespace detail {
 
-inline constexpr std::array<std::string_view, 31> kSchemaTokens{{
+inline constexpr std::array<std::string_view, 31> kSchemaTokens{
     "HEADER_START",  "HEADER_END",  "FREQUENCY_START",
     "FREQUENCY_END", "rawdatafile", "source_name",
     "az_start",      "za_start",    "src_raj",
@@ -407,7 +413,7 @@ inline constexpr std::array<std::string_view, 31> kSchemaTokens{{
     "pulsarcentric", "nbins",       "nsamples",
     "nifs",          "npuls",       "refdm",
     "signed",
-}};
+};
 
 [[nodiscard]] inline bool is_schema_token(std::string_view token) noexcept {
     return std::ranges::any_of(
