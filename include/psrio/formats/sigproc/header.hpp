@@ -37,7 +37,7 @@ struct NameId {
 };
 
 /// Telescope ids recognized in pulsar and FRB archives.
-inline constexpr auto kTelescopes = std::to_array<NameId>({
+inline constexpr std::array<NameId, 22> kTelescopes{{
     {.id = 0, .name = "Fake"},       {.id = 1, .name = "Arecibo"},
     {.id = 2, .name = "Ooty"},       {.id = 3, .name = "Nancay"},
     {.id = 4, .name = "Parkes"},     {.id = 5, .name = "Jodrell"},
@@ -49,11 +49,11 @@ inline constexpr auto kTelescopes = std::to_array<NameId>({
     {.id = 40, .name = "NC"},        {.id = 41, .name = "NGNC"},
     {.id = 64, .name = "MeerKAT"},   {.id = 65, .name = "KAT-7"},
     {.id = 82, .name = "eMerlin"},   {.id = 1916, .name = "I-LOFAR"},
-});
+}};
 
 /// Backend ids. Id 10 is "BPSR"; DSPSR uses "ARTEMIS" for
 /// that id when the telescope is not Parkes.
-inline constexpr auto kMachines = std::to_array<NameId>({
+inline constexpr std::array<NameId, 20> kMachines{{
     {.id = 0, .name = "FAKE"},       {.id = 1, .name = "PSPM"},
     {.id = 2, .name = "WAPP"},       {.id = 3, .name = "AOFTM"},
     {.id = 4, .name = "BPP"},        {.id = 5, .name = "OOTY"},
@@ -64,7 +64,7 @@ inline constexpr auto kMachines = std::to_array<NameId>({
     {.id = 30, .name = "MWA-VCS"},   {.id = 31, .name = "MWAX-VCS"},
     {.id = 32, .name = "MWAX-RTB"},  {.id = 40, .name = "ADU"},
     {.id = 41, .name = "iTPM"},      {.id = 83, .name = "ROACH"},
-});
+}};
 
 [[nodiscard]] inline std::string_view name_from(std::span<const NameId> table,
                                                 std::int32_t id) noexcept {
@@ -110,7 +110,7 @@ machine_id_from_name(std::string_view name) noexcept {
     return id_from(kMachines, name);
 }
 
-inline constexpr auto kDataTypes = std::to_array<NameId>({
+inline constexpr std::array<NameId, 7> kDataTypes{{
     {.id = 0, .name = "raw data"},
     {.id = 1, .name = "filterbank"},
     {.id = 2, .name = "time series"},
@@ -118,7 +118,7 @@ inline constexpr auto kDataTypes = std::to_array<NameId>({
     {.id = 4, .name = "amplitude spectrum"},
     {.id = 5, .name = "complex spectrum"},
     {.id = 6, .name = "dedispersed subbands"},
-});
+}};
 
 /// SIGPROC data_type names. Ids outside 0–6 are "unknown".
 [[nodiscard]] inline std::string_view data_type_name(std::int32_t id) noexcept {
@@ -395,7 +395,7 @@ private:
 
 namespace detail {
 
-inline constexpr auto kSchemaTokens = std::to_array<std::string_view>({
+inline constexpr std::array<std::string_view, 31> kSchemaTokens{{
     "HEADER_START",  "HEADER_END",  "FREQUENCY_START",
     "FREQUENCY_END", "rawdatafile", "source_name",
     "az_start",      "za_start",    "src_raj",
@@ -407,7 +407,7 @@ inline constexpr auto kSchemaTokens = std::to_array<std::string_view>({
     "pulsarcentric", "nbins",       "nsamples",
     "nifs",          "npuls",       "refdm",
     "signed",
-});
+}};
 
 [[nodiscard]] inline bool is_schema_token(std::string_view token) noexcept {
     return std::ranges::any_of(
