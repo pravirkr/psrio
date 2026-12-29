@@ -34,9 +34,15 @@
 #include <utility>
 #include <vector>
 
+namespace psrio::formats::psrfits {
+
+/// Fixed dspsr quantization levels for 2-bit search-mode PSRFITS.
+inline constexpr std::array<float, 4> kTwoBit{-2.0F, -0.5F, 0.5F, 2.0F};
+
+} // namespace psrio::formats::psrfits
+
 namespace psrio::formats::psrfits::detail {
 
-inline constexpr std::array<float, 4> kTwoBit{-2.0F, -0.5F, 0.5F, 2.0F};
 inline constexpr double kFreqAtolMhz = 1.0e-4;
 
 struct DataLayout {
@@ -48,6 +54,7 @@ struct DataLayout {
     int group{1};
     int stride{0};
     bool fast{false};
+    bool raw_contiguous{false};
     bool little_endian_i16{false};
 };
 
@@ -254,6 +261,16 @@ struct PolPlan {
                   layout.pol_axis == 1 && layout.chan_axis == 2 &&
                   layout.shape[0] == time_len && layout.shape[1] == npol &&
                   layout.shape[2] == want_chan;
+    // Packed (1-, 2-, or 4-bit) data is contiguous [time][pol][chan_bytes]
+    // when stored time-major with one sample per time element (group == 1),
+    // or with a single polarisation (where multiple samples packed along the
+    // channel axis still lie consecutively in time, e.g. CryoPAF).
+    layout.raw_contiguous =
+        layout.fast ||
+        (nbits < 8 && (nchan * nbits) % 8 == 0 && layout.time_axis == 0 &&
+         layout.pol_axis == 1 && layout.chan_axis == 2 &&
+         layout.shape[0] == time_len && layout.shape[1] == npol &&
+         layout.shape[2] == want_chan && (layout.group == 1 || npol == 1));
     return layout;
 }
 
@@ -364,6 +381,62 @@ inline void decode_i16_row(const std::byte* base0,
     }
 }
 
+/// Stokes I of one contiguous packed (1-, 2-, or 4-bit) sample. @p base0 and
+/// @p base1 hold the first and second products, MSB-first across channels.
+/// 2-bit data uses kTwoBit and ignores ZERO_OFF; 1- and 4-bit subtract
+/// cal.zero when calibrated.
+template <bool Sum>
+inline void decode_packed_row(const std::byte* base0,
+                              const std::byte* base1,
+                              int nbits,
+                              bool calibrated,
+                              const RowCalibration& cal,
+                              std::size_t nchan,
+                              float* out) noexcept {
+    const auto bits             = static_cast<unsigned>(nbits);
+    const unsigned spb          = 8U / bits;
+    const unsigned mask         = (1U << bits) - 1U;
+    const std::size_t row_bytes = nchan / spb;
+    const auto value_of         = [&](unsigned digit) noexcept -> float {
+        if (nbits == 2) {
+            return kTwoBit[static_cast<std::size_t>(digit)];
+        }
+        return calibrated ? (static_cast<float>(digit) - cal.zero)
+                          : static_cast<float>(digit);
+    };
+    const float* scl0 = cal.scl0;
+    const float* off0 = cal.off0;
+    const float* scl1 = cal.scl1;
+    const float* off1 = cal.off1;
+    const float* wts  = cal.wts;
+    for (std::size_t byte_idx = 0; byte_idx < row_bytes; ++byte_idx) {
+        const auto byte0 =
+            static_cast<unsigned>(static_cast<std::uint8_t>(base0[byte_idx]));
+        unsigned byte1 = 0U;
+        if constexpr (Sum) {
+            byte1 = static_cast<unsigned>(
+                static_cast<std::uint8_t>(base1[byte_idx]));
+        }
+        const std::size_t chan0 = byte_idx * spb;
+        for (unsigned field = 0; field < spb; ++field) {
+            const unsigned shift   = (spb - 1U - field) * bits;
+            const std::size_t chan = chan0 + field;
+            float value            = value_of((byte0 >> shift) & mask);
+            if (calibrated) {
+                value = (value * scl0[chan]) + off0[chan];
+            }
+            if constexpr (Sum) {
+                float second = value_of((byte1 >> shift) & mask);
+                if (calibrated) {
+                    second = (second * scl1[chan]) + off1[chan];
+                }
+                value += second;
+            }
+            out[chan] = calibrated ? (value * wts[chan]) : value;
+        }
+    }
+}
+
 } // namespace psrio::formats::psrfits::detail
 
 namespace psrio::formats::psrfits {
@@ -373,16 +446,19 @@ namespace psrio::formats::psrfits {
  *        Stokes I that read_samples() returns.
  *
  * A raw sample is `npol * nchan` values of `nbits` bits, `[pol][chan]`, in
- * the stored channel order. Stokes I of channel `c` is product `pol0`, plus
- * product `pol0 + 1` when `sum`. With `calibrated`, each product value `v`
- * becomes `(v - zero) * scale + offset` and the result is multiplied by the
- * channel weight (RawCalibration); otherwise the product values are added
- * as they are.
+ * the stored channel order (sub-byte 1-, 2-, and 4-bit channels are packed
+ * MSB-first within each byte, with `nchan * nbits` a multiple of 8). Stokes I
+ * of channel `c` is product `pol0`, plus product `pol0 + 1` when `sum`. 2-bit
+ * digits map through `kTwoBit` and ignore `zero`. With `calibrated`, each
+ * product value `v` becomes `(v - zero) * scale + offset` (omitting `zero`
+ * for 2- and 16-bit) and the result is multiplied by the channel weight
+ * (RawCalibration); otherwise the product values are added as they are.
  */
 struct RawLayout {
     std::uint64_t nchan{0};
     std::uint64_t npol{0};
-    /// 8 (unsigned, or signed with `signint`) or 16 (signed).
+    /// 1, 2, 4 (MSB-first packed), 8 (unsigned, or signed with `signint`), or
+    /// 16 (signed).
     int nbits{0};
     /// Bytes in one raw sample: `npol * nchan * nbits / 8`.
     std::uint64_t sample_bytes{0};
@@ -394,8 +470,8 @@ struct RawLayout {
     bool little_endian{false};
     /// Apply DAT_SCL/DAT_OFFS/ZERO_OFF and DAT_WTS (DecodeOptions).
     bool calibrated{false};
-    /// |ZERO_OFF| subtracted from 8-bit values; 0 for 16-bit or without
-    /// DecodeOptions::scloffs.
+    /// |ZERO_OFF| subtracted from 1-, 4-, and 8-bit values when calibrated;
+    /// 0 for 2- and 16-bit or without DecodeOptions::scloffs.
     float zero{0.0F};
 
     bool operator==(const RawLayout&) const = default;
@@ -653,9 +729,12 @@ public:
      */
     std::uint64_t read_products(std::uint64_t count, std::span<float> dest);
 
-    /// True when DATA is stored time-major at 8 or 16 bits, so read_raw()
-    /// applies. Other layouts decode on the host with read_samples().
-    [[nodiscard]] bool raw_supported() const noexcept { return m_layout.fast; }
+    /// True when DATA is stored as contiguous time-major 1-, 2-, 4-, 8-, or
+    /// 16-bit samples (`[time][pol][chan]`), so read_raw() applies. Other
+    /// layouts decode on the host with read_samples().
+    [[nodiscard]] bool raw_supported() const noexcept {
+        return m_layout.raw_contiguous;
+    }
 
     /// How read_raw() samples decode to Stokes I.
     [[nodiscard]] RawLayout raw_layout() const;
@@ -1471,7 +1550,7 @@ inline void SearchFile::decode_packed(const std::byte* cell,
             mask;
         float raw = 0.0F;
         if (m_input_nbits == 2) {
-            raw = detail::kTwoBit[static_cast<std::size_t>(digit)];
+            raw = kTwoBit[static_cast<std::size_t>(digit)];
         } else {
             raw = static_cast<float>(digit) - m_zero;
         }
@@ -1569,8 +1648,8 @@ inline SearchFile::Staged SearchFile::stage(std::uint64_t isub,
     std::uint64_t first = 0;
     std::uint64_t last  = m_nsblk;
     detail::CellRange range{m_data_range};
-    if (m_layout.fast) {
-        // Time-major rows: read a run of whole samples.
+    if (m_layout.raw_contiguous) {
+        // Time-major contiguous rows: read a run of whole samples.
         const auto stride = m_data_bytes / m_nsblk;
         const auto run    = std::max<std::uint64_t>(kStageBytes / stride, 1U);
         first             = isamp;
@@ -1611,9 +1690,9 @@ inline void SearchFile::fetch(const detail::CellRange& range,
          (range.offset - m_ahead->position()) > m_ahead->window_bytes())) {
         m_ahead.reset();
     }
-    // Time-major rows stored in the table stream through m_ahead.
-    if (m_ahead == nullptr && forward && m_prefetch && m_layout.fast &&
-        !m_data.heap) {
+    // Time-major contiguous rows stored in the table stream through m_ahead.
+    if (m_ahead == nullptr && forward && m_prefetch &&
+        m_layout.raw_contiguous && !m_data.heap) {
         start_read_ahead(range.offset);
     }
     if (m_ahead != nullptr) {
@@ -1671,10 +1750,12 @@ inline RawLayout SearchFile::raw_layout() const {
         .sample_bytes  = m_data_bytes / m_nsblk,
         .pol0          = m_pol0,
         .sum           = m_sum,
-        .signint       = m_signint,
+        .signint       = m_input_nbits == 8 ? m_signint : false,
         .little_endian = m_layout.little_endian_i16,
         .calibrated    = m_options.scloffs || m_options.weights,
-        .zero          = m_input_nbits == 8 ? m_zero : 0.0F,
+        .zero = (m_input_nbits == 1 || m_input_nbits == 4 || m_input_nbits == 8)
+                    ? m_zero
+                    : 0.0F,
     };
 }
 
@@ -1689,8 +1770,8 @@ inline std::uint64_t SearchFile::read_raw_append(std::uint64_t count,
                                                  std::span<std::byte> dest,
                                                  RawCalibration& cal) {
     if (!raw_supported()) {
-        throw ValidationError(
-            "psrio: read_raw needs time-major 8 or 16-bit DATA");
+        throw ValidationError("psrio: read_raw needs contiguous time-major "
+                              "1, 2, 4, 8, or 16-bit DATA");
     }
     const auto stride = m_data_bytes / m_nsblk;
     if (count > 0U &&
@@ -1770,7 +1851,8 @@ inline void SearchFile::start_read_ahead(std::uint64_t offset) {
 }
 
 inline void SearchFile::prefetch_start(std::uint64_t start_sample) {
-    if (!m_prefetch || !m_layout.fast || m_data.heap || m_table.nrows == 0U) {
+    if (!m_prefetch || !m_layout.raw_contiguous || m_data.heap ||
+        m_table.nrows == 0U) {
         return;
     }
     const auto isub = std::min(start_sample / m_nsblk, m_table.nrows - 1U);
@@ -1890,6 +1972,40 @@ inline void SearchFile::decode_run(const std::byte* cell,
         }
         return;
     }
+    if (m_input_nbits < 8 && m_layout.raw_contiguous) {
+        const bool calibrated   = m_options.scloffs || m_options.weights;
+        const auto row_bytes    = static_cast<std::size_t>(m_layout.stride);
+        const auto sample_bytes = static_cast<std::size_t>(m_npol) * row_bytes;
+        const auto pol0_bytes   = static_cast<std::size_t>(m_pol0) * row_bytes;
+        detail::RowCalibration cal{};
+        if (calibrated) {
+            cal = row_calibration(m_scales.data(), m_offsets.data(),
+                                  m_weights.data());
+        }
+        const auto nbits = m_input_nbits;
+        if (m_sum) {
+            run([=](const std::byte* bytes, std::uint64_t sample,
+                    std::span<float> out) {
+                const std::byte* base0 =
+                    bytes + (static_cast<std::size_t>(sample) * sample_bytes) +
+                    pol0_bytes;
+                detail::decode_packed_row<true>(base0, base0 + row_bytes, nbits,
+                                                calibrated, cal, nchan,
+                                                out.data());
+            });
+        } else {
+            run([=](const std::byte* bytes, std::uint64_t sample,
+                    std::span<float> out) {
+                const std::byte* base0 =
+                    bytes + (static_cast<std::size_t>(sample) * sample_bytes) +
+                    pol0_bytes;
+                detail::decode_packed_row<false>(base0, base0 + row_bytes,
+                                                 nbits, calibrated, cal, nchan,
+                                                 out.data());
+            });
+        }
+        return;
+    }
     if (m_input_nbits < 8) {
         if (m_sum) {
             run([this](const std::byte* bytes, std::uint64_t sample,
@@ -1988,8 +2104,7 @@ inline void SearchFile::decode_products(const std::byte* cell,
                         const auto at    = pol_base + chan0 + field;
                         if (m_input_nbits == 2) {
                             const float level =
-                                detail::kTwoBit[static_cast<std::size_t>(
-                                    digit)];
+                                kTwoBit[static_cast<std::size_t>(digit)];
                             out[at] = calibrated
                                           ? std::fma(level, scl[at], off[at])
                                           : level;
@@ -2223,19 +2338,32 @@ inline void decode_raw(const RawLayout& layout,
         }
         return left * right;
     };
-    if ((layout.nbits != 8 && layout.nbits != 16) || layout.npol == 0U ||
-        layout.pol0 >= layout.npol ||
+    const bool valid_bits = layout.nbits == 1 || layout.nbits == 2 ||
+                            layout.nbits == 4 || layout.nbits == 8 ||
+                            layout.nbits == 16;
+    if (!valid_bits || layout.npol == 0U || layout.pol0 >= layout.npol ||
         (layout.sum && layout.pol0 + 1U >= layout.npol)) {
-        throw ValidationError("psrio: raw layout is not 8 or 16-bit "
-                              "time-major data");
+        throw ValidationError(
+            "psrio: raw layout is not contiguous time-major 1, 2, 4, 8, or "
+            "16-bit data");
     }
-    const auto bytes_per_value_u64 =
-        static_cast<std::uint64_t>(layout.nbits / 8);
-    const auto per_row_u64     = checked_size(layout.npol, layout.nchan);
-    const auto expected_stride = checked_size(per_row_u64, bytes_per_value_u64);
+    const auto per_row_u64      = checked_size(layout.npol, layout.nchan);
+    std::uint64_t pol_bytes_u64 = 0;
+    if (layout.nbits < 8) {
+        const auto spb = 8U / static_cast<std::uint64_t>(layout.nbits);
+        if (layout.nchan % spb != 0U) {
+            throw ValidationError("psrio: packed raw layout NCHAN is not a "
+                                  "whole number of bytes");
+        }
+        pol_bytes_u64 = layout.nchan / spb;
+    } else {
+        pol_bytes_u64 = checked_size(
+            layout.nchan, static_cast<std::uint64_t>(layout.nbits / 8));
+    }
+    const auto expected_stride = checked_size(layout.npol, pol_bytes_u64);
     if (layout.sample_bytes != expected_stride) {
-        throw ValidationError("psrio: raw layout is not 8 or 16-bit "
-                              "time-major data");
+        throw ValidationError(
+            "psrio: raw layout sample_bytes does not match geometry");
     }
     std::uint64_t max_sample = 0;
     for (const auto& segment : cal.segments) {
@@ -2263,11 +2391,11 @@ inline void decode_raw(const RawLayout& layout,
                 "psrio: raw calibration does not cover every segment");
         }
     }
-    const auto nchan           = static_cast<std::size_t>(layout.nchan);
-    const auto per_row         = static_cast<std::size_t>(per_row_u64);
-    const auto stride          = static_cast<std::size_t>(layout.sample_bytes);
-    const auto pol0            = static_cast<std::size_t>(layout.pol0);
-    const auto bytes_per_value = static_cast<std::size_t>(bytes_per_value_u64);
+    const auto nchan     = static_cast<std::size_t>(layout.nchan);
+    const auto per_row   = static_cast<std::size_t>(per_row_u64);
+    const auto stride    = static_cast<std::size_t>(layout.sample_bytes);
+    const auto pol0      = static_cast<std::size_t>(layout.pol0);
+    const auto pol_bytes = static_cast<std::size_t>(pol_bytes_u64);
     for (std::size_t seg = 0; seg < nseg; ++seg) {
         const auto& segment = cal.segments[seg];
         detail::RowCalibration row{};
@@ -2285,10 +2413,22 @@ inline void decode_raw(const RawLayout& layout,
         }
         for (std::uint64_t index = 0; index < segment.count; ++index) {
             const auto sample = static_cast<std::size_t>(segment.first + index);
-            const std::byte* first  = data.data() + (sample * stride) +
-                                      (pol0 * nchan * bytes_per_value);
-            const std::byte* second = first + (nchan * bytes_per_value);
+            const std::byte* first =
+                data.data() + (sample * stride) + (pol0 * pol_bytes);
+            const std::byte* second = first + pol_bytes;
             float* out              = dest.data() + (sample * nchan);
+            if (layout.nbits < 8) {
+                if (layout.sum) {
+                    detail::decode_packed_row<true>(first, second, layout.nbits,
+                                                    layout.calibrated, row,
+                                                    nchan, out);
+                } else {
+                    detail::decode_packed_row<false>(
+                        first, second, layout.nbits, layout.calibrated, row,
+                        nchan, out);
+                }
+                continue;
+            }
             if (layout.nbits == 16) {
                 if (layout.sum) {
                     detail::decode_i16_row<true>(

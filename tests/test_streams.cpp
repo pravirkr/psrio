@@ -505,18 +505,231 @@ TEST_CASE("SearchStream raw reads handle lazy mode and mismatched layouts",
         CHECK(stream.read_samples<float>(3) == ref.read_samples<float>(3));
     }
 
-    SECTION("4-bit stream rejects read_raw including zero count") {
-        constexpr std::array<std::uint8_t, 4> kPacked = {0x12, 0x34, 0x56,
-                                                         0x78};
-        const TempPath first("raw_4bit_stream.sf");
-        write_custom(first.path(), 0.0, 0, 0.0, 0, 4, "'(2,1,2)'", kPacked);
-        const std::array<std::filesystem::path, 1> paths = {first.path()};
-        SearchStream stream(paths);
-        CHECK_FALSE(stream.raw_supported());
-        std::vector<std::byte> raw(8);
+    SECTION(
+        "packed 1, 2, and 4-bit streams read raw across files and mid-row") {
+        const auto write_packed =
+            [](const std::filesystem::path& path, double offs_s, int nsuboffs,
+               int nbits, int npol, int nchan, int nsblk, double zero_off,
+               std::string_view tdim, std::span<const std::uint8_t> data) {
+                FitsFileBytes file;
+                file.begin_hdu();
+                file.key("SIMPLE", "T");
+                file.key("BITPIX", "8");
+                file.key("NAXIS", "0");
+                file.key("EXTEND", "T");
+                file.key("FITSTYPE", "'PSRFITS'");
+                file.key("OBS_MODE", "'SEARCH'");
+                file.key("TELESCOP", "'Parkes'");
+                file.key("SRC_NAME", "'PackedRaw'");
+                file.key("STT_IMJD", "50000");
+                file.key("STT_SMJD", "0");
+                file.key("STT_OFFS", std::to_string(offs_s));
+                file.end_header();
+
+                std::vector<std::byte> row;
+                append_be(row, static_cast<double>(nsblk));
+                append_be(row, 0.5 * static_cast<double>(nsblk));
+                for (int c = 0; c < nchan; ++c) {
+                    append_be(row, 1400.0 - static_cast<double>(c));
+                }
+                for (int c = 0; c < nchan; ++c) {
+                    append_be(row, c % 3 == 0 ? 0.5F : 1.0F);
+                }
+                for (int i = 0; i < npol * nchan; ++i) {
+                    append_be(row, 0.25F * static_cast<float>(i % 4));
+                }
+                for (int i = 0; i < npol * nchan; ++i) {
+                    append_be(row, 1.0F + (0.125F * static_cast<float>(i % 5)));
+                }
+                for (const auto b : data) {
+                    append_be(row, b);
+                }
+
+                file.begin_hdu();
+                file.key("XTENSION", "'BINTABLE'");
+                file.key("BITPIX", "8");
+                file.key("NAXIS", "2");
+                file.key("NAXIS1", std::to_string(row.size()));
+                file.key("NAXIS2", "1");
+                file.key("PCOUNT", "0");
+                file.key("GCOUNT", "1");
+                file.key("TFIELDS", "7");
+                file.key("EXTNAME", "'SUBINT'");
+                file.key("TTYPE1", "'TSUBINT'");
+                file.key("TFORM1", "'1D'");
+                file.key("TTYPE2", "'OFFS_SUB'");
+                file.key("TFORM2", "'1D'");
+                file.key("TTYPE3", "'DAT_FREQ'");
+                file.key("TFORM3", std::to_string(nchan) + "D");
+                file.key("TTYPE4", "'DAT_WTS'");
+                file.key("TFORM4", std::to_string(nchan) + "E");
+                file.key("TTYPE5", "'DAT_OFFS'");
+                file.key("TFORM5", std::to_string(npol * nchan) + "E");
+                file.key("TTYPE6", "'DAT_SCL'");
+                file.key("TFORM6", std::to_string(npol * nchan) + "E");
+                file.key("TTYPE7", "'DATA'");
+                file.key("TFORM7", std::to_string(data.size()) + "B");
+                file.key("TDIM7", tdim);
+                file.key("NPOL", std::to_string(npol));
+                file.key("NCHAN", std::to_string(nchan));
+                file.key("NBITS", std::to_string(nbits));
+                file.key("NSBLK", std::to_string(nsblk));
+                file.key("TBIN", "1.0");
+                file.key("POL_TYPE", npol == 2 ? "'AABB'" : "'INTEN'");
+                file.key("ZERO_OFF", std::to_string(zero_off));
+                file.key("SIGNINT", "0");
+                file.key("NSUBOFFS", std::to_string(nsuboffs));
+                file.end_header();
+                file.raw(row);
+                file.pad_data();
+                file.write(path);
+            };
+
+        struct StreamCase {
+            int nbits;
+            int npol;
+            bool grouped_tdim;
+            bool calibrated;
+            double zero_off;
+        };
+        const std::array<StreamCase, 6> cases{{
+            {.nbits        = 1,
+             .npol         = 1,
+             .grouped_tdim = false,
+             .calibrated   = true,
+             .zero_off     = 0.5},
+            {.nbits        = 1,
+             .npol         = 2,
+             .grouped_tdim = false,
+             .calibrated   = false,
+             .zero_off     = 0.5},
+            {.nbits        = 2,
+             .npol         = 1,
+             .grouped_tdim = true,
+             .calibrated   = true,
+             .zero_off     = 1.5},
+            {.nbits        = 2,
+             .npol         = 2,
+             .grouped_tdim = false,
+             .calibrated   = true,
+             .zero_off     = 1.5},
+            {.nbits        = 4,
+             .npol         = 1,
+             .grouped_tdim = false,
+             .calibrated   = true,
+             .zero_off     = 7.5},
+            {.nbits        = 4,
+             .npol         = 2,
+             .grouped_tdim = false,
+             .calibrated   = false,
+             .zero_off     = 7.5},
+        }};
+
+        for (const auto& tc : cases) {
+            CAPTURE(tc.nbits, tc.npol, tc.grouped_tdim, tc.calibrated);
+            constexpr int kNchan = 8;
+            constexpr int kNsblk = 8;
+            const int spb        = 8 / tc.nbits;
+            const int chan_bytes = kNchan / spb;
+            const auto row_bytes = static_cast<std::size_t>(kNsblk) *
+                                   static_cast<std::size_t>(tc.npol) *
+                                   static_cast<std::size_t>(chan_bytes);
+            const std::string tdim =
+                tc.grouped_tdim ? ("'(" + std::to_string(kNchan) + "," +
+                                   std::to_string(tc.npol) + "," +
+                                   std::to_string(kNsblk / spb) + ")'")
+                                : ("'(" + std::to_string(chan_bytes) + "," +
+                                   std::to_string(tc.npol) + "," +
+                                   std::to_string(kNsblk) + ")'");
+
+            std::vector<std::uint8_t> data_a(row_bytes);
+            std::vector<std::uint8_t> data_b(row_bytes);
+            for (std::size_t i = 0; i < row_bytes; ++i) {
+                data_a[i] =
+                    static_cast<std::uint8_t>(((i * 37U) + 11U) & 0xFFU);
+                data_b[i] =
+                    static_cast<std::uint8_t>(((i * 53U) + 29U) & 0xFFU);
+            }
+
+            const TempPath first("raw_packed_stream_a.sf");
+            const TempPath second("raw_packed_stream_b.sf");
+            write_packed(first.path(), 0.0, 0, tc.nbits, tc.npol, kNchan,
+                         kNsblk, tc.zero_off, tdim, data_a);
+            write_packed(second.path(), static_cast<double>(kNsblk), 1,
+                         tc.nbits, tc.npol, kNchan, kNsblk, tc.zero_off, tdim,
+                         data_b);
+            const std::array<std::filesystem::path, 2> paths = {first.path(),
+                                                                second.path()};
+
+            const DecodeOptions opts{.scloffs = tc.calibrated,
+                                     .weights = tc.calibrated};
+            SearchStream ref(paths, opts);
+            ref.seek(3);
+            const auto expected = ref.read_samples<float>(10);
+
+            for (const bool lazy : {false, true}) {
+                SearchStream stream(paths, opts, {}, !lazy, lazy);
+                REQUIRE(stream.raw_supported());
+                const auto layout = stream.raw_layout();
+                const auto expected_stride =
+                    static_cast<std::uint64_t>(tc.npol) *
+                    static_cast<std::uint64_t>(chan_bytes);
+                CHECK(layout.sample_bytes == expected_stride);
+                stream.seek(3);
+                std::vector<std::byte> raw(
+                    static_cast<std::size_t>(10U * layout.sample_bytes));
+                RawCalibration cal;
+                REQUIRE(stream.read_raw(10, raw, cal) == 10U);
+                REQUIRE(cal.segments.size() == 2U);
+                CHECK(cal.segments[0].count == 5U);
+                CHECK(cal.segments[1].count == 5U);
+                std::vector<float> got(std::size_t{10} * kNchan);
+                decode_raw(layout, raw, cal, got);
+                CHECK(got == expected);
+            }
+        }
+
+        // Packed multi-pol grouped TDIM is rejected, including zero count.
+        std::vector<std::uint8_t> grouped_2pol(32, 0x5AU);
+        const TempPath bad_file("raw_packed_2pol_grouped.sf");
+        write_packed(bad_file.path(), 0.0, 0, 2, 2, 8, 8, 1.5, "'(8,2,2)'",
+                     grouped_2pol);
+        const std::array<std::filesystem::path, 1> bad_paths = {
+            bad_file.path()};
+        SearchStream bad_stream(bad_paths);
+        CHECK_FALSE(bad_stream.raw_supported());
+        std::vector<std::byte> raw(64);
         RawCalibration cal;
-        CHECK_THROWS_AS(stream.read_raw(0, raw, cal), psrio::ValidationError);
-        CHECK_THROWS_AS(stream.read_raw(1, raw, cal), psrio::ValidationError);
+        CHECK_THROWS_AS(bad_stream.read_raw(0, raw, cal),
+                        psrio::ValidationError);
+        CHECK_THROWS_AS(bad_stream.read_raw(1, raw, cal),
+                        psrio::ValidationError);
+        CHECK(bad_stream.read_samples<float>(8).size() == 64U);
+
+        // 4-bit ZERO_OFF mismatch disables read_raw; 2-bit ignores ZERO_OFF.
+        std::vector<std::uint8_t> z4_a(32, 0x3AU);
+        std::vector<std::uint8_t> z4_b(32, 0x4BU);
+        const TempPath f4a("raw_4bit_zero_a.sf");
+        const TempPath f4b("raw_4bit_zero_b.sf");
+        write_packed(f4a.path(), 0.0, 0, 4, 1, 8, 8, 7.5, "'(4,1,8)'", z4_a);
+        write_packed(f4b.path(), 8.0, 1, 4, 1, 8, 8, 6.5, "'(4,1,8)'", z4_b);
+        const std::array<std::filesystem::path, 2> z4_paths = {f4a.path(),
+                                                               f4b.path()};
+        SearchStream z4_stream(z4_paths);
+        CHECK_FALSE(z4_stream.raw_supported());
+        CHECK_THROWS_AS(z4_stream.read_raw(16, raw, cal), psrio::FormatError);
+
+        std::vector<std::uint8_t> z2_a(16, 0x1BU);
+        std::vector<std::uint8_t> z2_b(16, 0xE4U);
+        const TempPath f2a("raw_2bit_zero_a.sf");
+        const TempPath f2b("raw_2bit_zero_b.sf");
+        write_packed(f2a.path(), 0.0, 0, 2, 1, 8, 8, 1.5, "'(2,1,8)'", z2_a);
+        write_packed(f2b.path(), 8.0, 1, 2, 1, 8, 8, 3.0, "'(2,1,8)'", z2_b);
+        const std::array<std::filesystem::path, 2> z2_paths = {f2a.path(),
+                                                               f2b.path()};
+        SearchStream z2_stream(z2_paths);
+        REQUIRE(z2_stream.raw_supported());
+        CHECK(z2_stream.raw_layout().zero == 0.0F);
     }
 
     SECTION("SearchStream handles non-NSBLK chunks without losing read-ahead") {
