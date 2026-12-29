@@ -378,11 +378,11 @@ public:
             });
     }
 
-    /// True when the stream stores time-major 8 or 16-bit DATA with a
-    /// matching raw layout across every file checked so far, so read_raw()
-    /// applies. Eager streams check every file at open; lazy streams check
-    /// each later file when read_raw() reaches it, and a mismatch there turns
-    /// this false.
+    /// True when the stream stores contiguous time-major 1-, 2-, 4-, 8-, or
+    /// 16-bit DATA with a matching raw layout across every file checked so
+    /// far, so read_raw() applies. Eager streams check every file at open;
+    /// lazy streams check each later file when read_raw() reaches it, and a
+    /// mismatch there turns this false.
     [[nodiscard]] bool raw_supported() const noexcept {
         return m_raw_supported;
     }
@@ -393,7 +393,7 @@ public:
 
     /// Stored samples across files (SearchFile::read_raw()), replacing @p cal
     /// with their calibration (preserving vector capacity).
-    /// @throws ValidationError if raw_supported() is false (non-8/16-bit or
+    /// @throws ValidationError if raw_supported() is false (non-contiguous or
     ///         non-time-major DATA) or @p dest is too small.
     /// @throws FormatError if a file's raw layout differs from the first.
     std::uint64_t read_raw(std::uint64_t count,
@@ -867,8 +867,8 @@ inline std::uint64_t SearchStream::read_raw(std::uint64_t count,
                           "or products) differs between files");
     }
     if (!m_raw_supported) {
-        throw ValidationError(
-            "psrio: read_raw needs time-major 8 or 16-bit DATA");
+        throw ValidationError("psrio: read_raw needs contiguous time-major "
+                              "1, 2, 4, 8, or 16-bit DATA");
     }
     cal.clear();
     try {

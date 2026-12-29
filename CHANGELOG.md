@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.7.7] - 2026-12-29
+
+- **PSRFITS packed raw reads**:
+  - `SearchFile`/`SearchStream::raw_supported()`, `read_raw()`, `raw_layout()`, and `decode_raw()` now support contiguous time-major 1-, 2-, and 4-bit search-mode PSRFITS, with either `TDIM` form: `(NCHAN*NBITS/8, NPOL, NSBLK)` or `(NCHAN, NPOL, NSBLK*NBITS/8)` (e.g. CryoPAF).
+  - `RawLayout::zero` carries `|ZERO_OFF|` for calibrated 1- and 4-bit data and `0` for 2-bit data.
+  - Exposed `psrio::formats::psrfits::kTwoBit` publicly so downstream decoders share the 2-bit lookup table.
+  - Fixed `read_samples()` mixing polarisations and time samples of packed multi-polarisation data with `TDIM = (NCHAN, NPOL, NSBLK*NBITS/8)`; it now reads `[time][pol][chan]` like `read_products()` and `dspsr`.
+
 ## [0.7.6] - 2026-12-28
 
 - **CUDA**: the headers compile with nvcc 12.4, which rejects `std::to_array` of a type holding a `std::string_view` and template lambdas without a parameter list.
