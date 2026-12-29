@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.7.7] - 2026-12-29
 
 - **PSRFITS packed raw reads**:
   - `SearchFile`/`SearchStream::raw_supported()`, `read_raw()`, `raw_layout()`, and `decode_raw()` now support contiguous time-major 1-, 2-, and 4-bit search-mode PSRFITS, with either `TDIM` form: `(NCHAN*NBITS/8, NPOL, NSBLK)` or `(NCHAN, NPOL, NSBLK*NBITS/8)` (e.g. CryoPAF).
