@@ -5,9 +5,10 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 - **PSRFITS packed raw reads**:
-  - `SearchFile`/`SearchStream::raw_supported()`, `read_raw()`, `raw_layout()`, and `decode_raw()` now support contiguous time-major 1-, 2-, and 4-bit search-mode PSRFITS (including single-polarisation grouped `TDIM` such as CryoPAF, while rejecting non-contiguous multi-polarisation grouped layouts).
+  - `SearchFile`/`SearchStream::raw_supported()`, `read_raw()`, `raw_layout()`, and `decode_raw()` now support contiguous time-major 1-, 2-, and 4-bit search-mode PSRFITS, with either `TDIM` form: `(NCHAN*NBITS/8, NPOL, NSBLK)` or `(NCHAN, NPOL, NSBLK*NBITS/8)` (e.g. CryoPAF).
   - `RawLayout::zero` carries `|ZERO_OFF|` for calibrated 1- and 4-bit data and `0` for 2-bit data.
   - Exposed `psrio::formats::psrfits::kTwoBit` publicly so downstream decoders share the 2-bit lookup table.
+  - Fixed `read_samples()` mixing polarisations and time samples of packed multi-polarisation data with `TDIM = (NCHAN, NPOL, NSBLK*NBITS/8)`; it now reads `[time][pol][chan]` like `read_products()` and `dspsr`.
 
 ## [0.7.6] - 2026-12-28
 

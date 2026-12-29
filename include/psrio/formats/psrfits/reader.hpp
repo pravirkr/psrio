@@ -261,16 +261,13 @@ struct PolPlan {
                   layout.pol_axis == 1 && layout.chan_axis == 2 &&
                   layout.shape[0] == time_len && layout.shape[1] == npol &&
                   layout.shape[2] == want_chan;
-    // Packed (1-, 2-, or 4-bit) data is contiguous [time][pol][chan_bytes]
-    // when stored time-major with one sample per time element (group == 1),
-    // or with a single polarisation (where multiple samples packed along the
-    // channel axis still lie consecutively in time, e.g. CryoPAF).
+    // Time-major packed (1-, 2-, or 4-bit) bytes are always stored as
+    // [time][pol][chan_bytes], as dspsr reads them. TDIM (NCHAN, NPOL,
+    // NSBLK/spb) only scales the time axis so that the product matches TFORM
+    // (e.g. CryoPAF); it does not group samples by polarisation.
     layout.raw_contiguous =
-        layout.fast ||
-        (nbits < 8 && (nchan * nbits) % 8 == 0 && layout.time_axis == 0 &&
-         layout.pol_axis == 1 && layout.chan_axis == 2 &&
-         layout.shape[0] == time_len && layout.shape[1] == npol &&
-         layout.shape[2] == want_chan && (layout.group == 1 || npol == 1));
+        layout.fast || (nbits < 8 && layout.time_axis == 0 &&
+                        layout.pol_axis == 1 && layout.chan_axis == 2);
     return layout;
 }
 
@@ -412,6 +409,7 @@ inline void decode_packed_row(const std::byte* base0,
     for (std::size_t byte_idx = 0; byte_idx < row_bytes; ++byte_idx) {
         const auto byte0 =
             static_cast<unsigned>(static_cast<std::uint8_t>(base0[byte_idx]));
+        // NOLINTNEXTLINE(misc-const-correctness): read when Sum
         unsigned byte1 = 0U;
         if constexpr (Sum) {
             byte1 = static_cast<unsigned>(

@@ -592,7 +592,7 @@ TEST_CASE("SearchStream raw reads handle lazy mode and mismatched layouts",
             bool calibrated;
             double zero_off;
         };
-        const std::array<StreamCase, 6> cases{{
+        const std::array<StreamCase, 7> cases{{
             {.nbits        = 1,
              .npol         = 1,
              .grouped_tdim = false,
@@ -611,6 +611,11 @@ TEST_CASE("SearchStream raw reads handle lazy mode and mismatched layouts",
             {.nbits        = 2,
              .npol         = 2,
              .grouped_tdim = false,
+             .calibrated   = true,
+             .zero_off     = 1.5},
+            {.nbits        = 2,
+             .npol         = 2,
+             .grouped_tdim = true,
              .calibrated   = true,
              .zero_off     = 1.5},
             {.nbits        = 4,
@@ -689,11 +694,11 @@ TEST_CASE("SearchStream raw reads handle lazy mode and mismatched layouts",
             }
         }
 
-        // Packed multi-pol grouped TDIM is rejected, including zero count.
-        std::vector<std::uint8_t> grouped_2pol(32, 0x5AU);
-        const TempPath bad_file("raw_packed_2pol_grouped.sf");
-        write_packed(bad_file.path(), 0.0, 0, 2, 2, 8, 8, 1.5, "'(8,2,2)'",
-                     grouped_2pol);
+        // Packed channel-major TDIM is rejected, including zero count.
+        const std::vector<std::uint8_t> chan_major(8, 0x5AU);
+        const TempPath bad_file("raw_packed_chan_major.sf");
+        write_packed(bad_file.path(), 0.0, 0, 4, 1, 8, 2, 7.5, "'(2,1,4)'",
+                     chan_major);
         const std::array<std::filesystem::path, 1> bad_paths = {
             bad_file.path()};
         SearchStream bad_stream(bad_paths);
@@ -704,7 +709,7 @@ TEST_CASE("SearchStream raw reads handle lazy mode and mismatched layouts",
                         psrio::ValidationError);
         CHECK_THROWS_AS(bad_stream.read_raw(1, raw, cal),
                         psrio::ValidationError);
-        CHECK(bad_stream.read_samples<float>(8).size() == 64U);
+        CHECK(bad_stream.read_samples<float>(2).size() == 16U);
 
         // 4-bit ZERO_OFF mismatch disables read_raw; 2-bit ignores ZERO_OFF.
         std::vector<std::uint8_t> z4_a(32, 0x3AU);

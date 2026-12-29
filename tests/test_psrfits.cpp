@@ -1260,38 +1260,139 @@ TEST_CASE("SearchFile read_raw rejects unsupported layouts and decode_raw "
         }
     }
 
-    SECTION("packed multi-pol grouped TDIM is not raw_supported") {
-        Geometry geo;
-        geo.nchan = 8;
-        geo.npol  = 2;
-        geo.nbits = 2;
-        geo.nsblk = 8;
-        geo.nsub  = 1;
-        geo.pol   = "AABB";
-        std::vector<std::byte> table;
-        push_row_prefix(table, geo, std::vector<double>{1, 2, 3, 4, 5, 6, 7, 8},
-                        std::vector<float>(8, 1.0F),
-                        std::vector<float>(16, 0.0F),
-                        std::vector<float>(16, 1.0F), 8.0e-3, 4.0e-3);
-        table.resize(table.size() + 32U, std::byte{0x1B});
-        FitsFileBytes file;
-        primary_cards(file);
-        // TDIM (NCHAN, NPOL, NSBLK/4) with NPOL=2 packs 4 samples per pol
-        // before the next pol, so samples are not contiguous [time][pol][chan].
-        subint_header(file, geo, table.size(), "'(8,2,2)'");
-        file.raw(table);
-        file.pad_data();
-        const TempPath path("psrio-psrfits-raw-2bit-grouped-2pol.sf");
-        file.write(path.path());
+    SECTION("packed multi-pol samples keep [time][pol][chan] order for both "
+            "TDIM forms") {
+        using psrio::formats::psrfits::DecodeOptions;
+        constexpr int kNchan = 8;
+        constexpr int kNsblk = 8;
+        // Stored digit of one (sample, pol, chan), before masking to nbits.
+        const auto digit_of = [](int samp, int pol, int chan) {
+            return static_cast<unsigned>((samp * samp) + (5 * pol) +
+                                         (3 * chan * (pol + 1)) +
+                                         ((samp * pol) / 2));
+        };
+        for (const int nbits : {1, 2, 4}) {
+            for (const int npol : {2, 4}) {
+                Geometry geo;
+                geo.nchan = kNchan;
+                geo.npol  = npol;
+                geo.nbits = nbits;
+                geo.nsblk = kNsblk;
+                geo.nsub  = 1;
+                geo.pol   = npol == 2 ? "AABB" : "IQUV";
+                geo.zero  = 0.5;
 
-        SearchFile reader(path.path());
-        CHECK_FALSE(reader.raw_supported());
-        RawCalibration cal;
-        std::vector<std::byte> buf(64);
-        CHECK_THROWS_AS(reader.read_raw(1, buf, cal), psrio::ValidationError);
-        CHECK_THROWS_AS(reader.read_raw(0, buf, cal), psrio::ValidationError);
-        // Host fallback still decodes normally.
-        CHECK(reader.read_samples<float>(8).size() == 64U);
+                const int spb        = 8 / nbits;
+                const int chan_bytes = kNchan / spb;
+                const unsigned mask = (1U << static_cast<unsigned>(nbits)) - 1U;
+                const auto level_of = [&](int samp, int pol, int chan) {
+                    const unsigned digit = digit_of(samp, pol, chan) & mask;
+                    if (nbits == 2) {
+                        constexpr std::array<float, 4> kLevels{-2.0F, -0.5F,
+                                                               0.5F, 2.0F};
+                        return kLevels[digit];
+                    }
+                    return static_cast<float>(digit) - 0.5F;
+                };
+
+                std::vector<std::byte> stored;
+                for (int samp = 0; samp < kNsblk; ++samp) {
+                    for (int pol = 0; pol < npol; ++pol) {
+                        for (int first = 0; first < kNchan; first += spb) {
+                            unsigned byte = 0U;
+                            for (int chan = first; chan < first + spb; ++chan) {
+                                byte = (byte << static_cast<unsigned>(nbits)) |
+                                       (digit_of(samp, pol, chan) & mask);
+                            }
+                            append_be(stored, static_cast<std::uint8_t>(byte));
+                        }
+                    }
+                }
+                // DAT_SCL is 2 and DAT_OFFS is 10 * pol: distinct per product.
+                const auto nvalues = static_cast<std::size_t>(npol) * kNchan;
+                std::vector<float> offsets(nvalues);
+                std::vector<float> products;
+                for (std::size_t i = 0; i < nvalues; ++i) {
+                    const std::size_t pol = i / kNchan;
+                    offsets[i]            = 10.0F * static_cast<float>(pol);
+                }
+                for (int samp = 0; samp < kNsblk; ++samp) {
+                    for (int pol = 0; pol < npol; ++pol) {
+                        for (int chan = 0; chan < kNchan; ++chan) {
+                            products.push_back(
+                                (2.0F * level_of(samp, pol, chan)) +
+                                (10.0F * static_cast<float>(pol)));
+                        }
+                    }
+                }
+                // Stokes I (product -1) or one product of every sample.
+                const auto expected = [&](int product) {
+                    std::vector<float> out;
+                    for (int samp = 0; samp < kNsblk; ++samp) {
+                        for (int chan = 0; chan < kNchan; ++chan) {
+                            const auto at = [&](int pol) {
+                                return products
+                                    [(((static_cast<std::size_t>(samp) * npol) +
+                                       pol) *
+                                      kNchan) +
+                                     chan];
+                            };
+                            if (product >= 0) {
+                                out.push_back(at(product));
+                            } else {
+                                out.push_back(npol == 2 ? at(0) + at(1)
+                                                        : at(0));
+                            }
+                        }
+                    }
+                    return out;
+                };
+
+                for (const bool grouped : {false, true}) {
+                    CAPTURE(nbits, npol, grouped);
+                    const std::string tdim =
+                        "'(" + std::to_string(grouped ? kNchan : chan_bytes) +
+                        "," + std::to_string(npol) + "," +
+                        std::to_string(grouped ? kNsblk / spb : kNsblk) + ")'";
+                    std::vector<std::byte> table;
+                    push_row_prefix(
+                        table, geo, std::vector<double>{8, 7, 6, 5, 4, 3, 2, 1},
+                        std::vector<float>(kNchan, 1.0F), offsets,
+                        std::vector<float>(nvalues, 2.0F), 8.0e-3, 4.0e-3);
+                    table.insert(table.end(), stored.begin(), stored.end());
+                    FitsFileBytes file;
+                    primary_cards(file);
+                    subint_header(file, geo, table.size(), tdim);
+                    file.raw(table);
+                    file.pad_data();
+                    const TempPath path("psrio-psrfits-packed-order.sf");
+                    file.write(path.path());
+
+                    SearchFile all(path.path());
+                    std::vector<float> got_products(products.size());
+                    REQUIRE(all.read_products(kNsblk, got_products) == kNsblk);
+                    CHECK(got_products == products);
+
+                    for (int product = -1; product < npol; ++product) {
+                        CAPTURE(product);
+                        const DecodeOptions options{.product = product};
+                        const auto want = expected(product);
+                        SearchFile host(path.path(), options);
+                        CHECK(host.read_samples<float>(kNsblk) == want);
+
+                        SearchFile reader(path.path(), options);
+                        REQUIRE(reader.raw_supported());
+                        std::vector<std::byte> raw(stored.size());
+                        RawCalibration cal;
+                        REQUIRE(reader.read_raw(kNsblk, raw, cal) == kNsblk);
+                        CHECK(raw == stored);
+                        std::vector<float> decoded(want.size());
+                        decode_raw(reader.raw_layout(), raw, cal, decoded);
+                        CHECK(decoded == want);
+                    }
+                }
+            }
+        }
     }
 
     SECTION("non-time-major packed TDIM is not raw_supported") {
