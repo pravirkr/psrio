@@ -2,6 +2,7 @@
 
 /// PSRDADA ring support. Opt in with this header; psrio.hpp does not include
 /// it. Linking `psrio::psrdada` supplies the PSRDADA include path and library.
+/// Linux only: it needs semtimedop(), as PSRDADA itself does.
 
 #include "psrio/astro.hpp"
 #include "psrio/common/types.hpp"
@@ -15,6 +16,7 @@
 #include <array>
 #include <ascii_header.h>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
@@ -284,11 +286,18 @@ inline std::optional<std::int64_t> to_integer(std::string_view text) {
     return value;
 }
 
+/// std::isfinite() that still works under `-ffast-math`, which lets the
+/// compiler assume that every value is finite.
+inline bool is_finite(double value) noexcept {
+    constexpr std::uint64_t kExponent = 0x7FF0'0000'0000'0000;
+    return (std::bit_cast<std::uint64_t>(value) & kExponent) != kExponent;
+}
+
 inline std::optional<double> to_real(const std::string& text) {
     char* end          = nullptr;
     const double value = std::strtod(text.c_str(), &end);
     if (text.empty() || end != text.c_str() + text.size() ||
-        !std::isfinite(value)) {
+        !is_finite(value)) {
         return std::nullopt;
     }
     return value;
@@ -318,7 +327,9 @@ struct WaitLimits {
         limits.stop_flag = stop_flag;
         if (timeout) {
             limits.deadline =
-                std::chrono::steady_clock::now() + std::min(*timeout, kLongest);
+                std::chrono::steady_clock::now() +
+                std::clamp(*timeout, std::chrono::milliseconds::zero(),
+                           kLongest);
         }
         return limits;
     }
@@ -426,22 +437,26 @@ inline void reset_reader(ipcbuf_t* ring) {
     }
 }
 
-/// Point the reader at its oldest unread header.
+/// On attach, point the reader at its oldest unread header.
 ///
-/// Most writers never end the header transfer. Its recorded start is then
-/// either the first header ever written or, if the writer locks the ring for
-/// each observation, the latest. The unread count gives the right page.
+/// The stored position is wrong after another PSRDADA reader has attached
+/// again and restarted at the recorded start of the transfer. The count of
+/// unread pages gives the right one.
 inline void seek_unread_header(ipcbuf_t* ring) {
-    constexpr int kSamples = 5;
+    constexpr int kSamples = 20;
     auto* sync             = ring->sync;
     const auto reader      = ring->iread;
     if (sync->r_xfers[reader] != sync->w_xfer) {
         return;
     }
+    const auto stored        = sync->r_bufs[reader];
     const auto oldest_unread = [&] {
         while (true) {
             const auto before = ipcbuf_get_nfull_iread(ring, reader);
             const auto wrote  = ipcbuf_get_write_count(ring);
+            if (wrote < before) {
+                return stored; // the ring is being reset or removed
+            }
             if (ipcbuf_get_nfull_iread(ring, reader) == before) {
                 return wrote - before;
             }
@@ -450,13 +465,24 @@ inline void seek_unread_header(ipcbuf_t* ring) {
     // The writer counts a page just before posting it, which can make the
     // result one too large for a moment.
     auto next = oldest_unread();
-    for (int i = 0; i < kSamples && next != sync->r_bufs[reader]; ++i) {
-        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    for (int i = 0; i < kSamples && next != stored; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
         next = std::min(next, oldest_unread());
     }
     sync->r_bufs[reader] = next;
-    ring->xfer           = sync->r_xfers[reader] % IPCBUF_XFERS;
-    set_mid_transfer(ring, true);
+}
+
+/// Make the next read take the page after the last one read.
+///
+/// Most writers never end the header transfer. Its recorded start is then
+/// either the first header ever written or, if the writer locks the ring for
+/// each observation, the latest. ipcbuf_get_next_read() would jump there.
+inline void continue_headers(ipcbuf_t* ring) {
+    const auto* sync = ring->sync;
+    if (sync->r_xfers[ring->iread] == sync->w_xfer) {
+        ring->xfer = sync->w_xfer % IPCBUF_XFERS;
+        set_mid_transfer(ring, true);
+    }
 }
 
 /// Acknowledge start-of-data for every header read so far.
@@ -480,20 +506,33 @@ inline void acknowledge_starts(const ipcbuf_t* ring) {
     }
 }
 
-/// Wait for and open the next header page.
-inline WaitStatus open_header_page(ipcbuf_t* ring,
-                                   const WaitLimits& limits,
-                                   const char*& page,
-                                   std::uint64_t& nbytes) {
-    if (ipcbuf_eod(ring) > 0) {
-        reset_reader(ring);
+/// Wait for the next header and copy it into @p text.
+inline WaitStatus
+read_header(ipcbuf_t* ring, const WaitLimits& limits, std::string& text) {
+    // Allocated here so that nothing throws while the page is open.
+    text.reserve(static_cast<std::size_t>(ipcbuf_get_bufsz(ring)));
+    while (true) {
+        if (ipcbuf_eod(ring) > 0) {
+            reset_reader(ring);
+        }
+        const auto status = wait_full(ring, limits);
+        if (status != WaitStatus::kReady) {
+            return status;
+        }
+        continue_headers(ring);
+        std::uint64_t nbytes = 0;
+        const char* page     = open_page(ring, nbytes);
+        text.assign(page, strnlen(page, static_cast<std::size_t>(nbytes)));
+        clear_page(ring);
+        acknowledge_starts(ring);
+        if (nbytes != 0U) {
+            return WaitStatus::kReady;
+        }
+        // A writer can end the header transfer with an empty page.
+        if (ipcbuf_eod(ring) == 0) {
+            throw IoError("psrio: PSRDADA header page is empty");
+        }
     }
-    const auto status = wait_full(ring, limits);
-    if (status == WaitStatus::kReady) {
-        seek_unread_header(ring);
-        page = open_page(ring, nbytes);
-    }
-    return status;
 }
 
 /// Discard pages to the end of the transfer and make the ring ready for the
@@ -525,7 +564,6 @@ public:
           m_data(std::exchange(other.m_data, nullptr)),
           m_connected(std::exchange(other.m_connected, false)),
           m_locked(std::exchange(other.m_locked, false)),
-          m_header_open(std::exchange(other.m_header_open, false)),
           m_holding_page(std::exchange(other.m_holding_page, false)),
           m_resumed(std::exchange(other.m_resumed, false)) {}
 
@@ -537,7 +575,6 @@ public:
             m_data         = std::exchange(other.m_data, nullptr);
             m_connected    = std::exchange(other.m_connected, false);
             m_locked       = std::exchange(other.m_locked, false);
-            m_header_open  = std::exchange(other.m_header_open, false);
             m_holding_page = std::exchange(other.m_holding_page, false);
             m_resumed      = std::exchange(other.m_resumed, false);
         }
@@ -565,11 +602,11 @@ public:
         m_locked = true;
         m_header = m_hdu->header_block;
         m_data   = &m_hdu->data_block->buf;
+        seek_unread_header(m_header);
         resume_position(m_header);
         m_resumed = resume_position(m_data);
     }
 
-    void set_header_open(bool open) noexcept { m_header_open = open; }
     void set_holding(bool holding) noexcept { m_holding_page = holding; }
 
     [[nodiscard]] ipcbuf_t* header() const noexcept { return m_header; }
@@ -583,10 +620,6 @@ public:
 
 private:
     void release() noexcept {
-        if (m_header_open && m_header != nullptr) {
-            ipcbuf_mark_cleared(m_header);
-            m_header_open = false;
-        }
         if (m_holding_page && m_data != nullptr) {
             ipcbuf_mark_cleared(m_data);
             m_holding_page = false;
@@ -613,7 +646,6 @@ private:
     ipcbuf_t* m_data    = nullptr;
     bool m_connected    = false;
     bool m_locked       = false;
-    bool m_header_open  = false;
     bool m_holding_page = false;
     bool m_resumed      = false;
 };
@@ -827,29 +859,14 @@ inline RingReader::RingReader(std::uint32_t key) {
         throw IoError("psrio: interrupted while skipping the rest of a "
                       "PSRDADA observation");
     }
-    std::uint64_t header_bytes = 0;
-    const char* header         = nullptr;
-    if (detail::open_header_page(m_guard.header(), {}, header, header_bytes) !=
+    std::string header;
+    if (detail::read_header(m_guard.header(), {}, header) !=
         WaitStatus::kReady) {
         throw IoError(
             "psrio: PSRDADA ring closed before a header was available");
     }
-    m_guard.set_header_open(true);
-    try {
-        parse_header(header);
-        parse_optional({header, strnlen(header, header_bytes)});
-    } catch (...) {
-        if (ipcbuf_mark_cleared(m_guard.header()) == 0) {
-            m_guard.set_header_open(false);
-            detail::acknowledge_starts(m_guard.header());
-        }
-        throw;
-    }
-    if (ipcbuf_mark_cleared(m_guard.header()) < 0) {
-        throw IoError("psrio: PSRDADA could not release the header page");
-    }
-    m_guard.set_header_open(false);
-    detail::acknowledge_starts(m_guard.header());
+    parse_header(header.c_str());
+    parse_optional(header);
 }
 
 /// Start time and coordinates. These never reject a header.
@@ -922,13 +939,13 @@ inline void RingReader::parse_header(const char* header) {
 
     const double bandwidth = detail::require_real(header, "BANDWIDTH", "BW");
     const double cfreq     = detail::require_real(header, "CFREQ", "FREQ");
-    if (!std::isfinite(bandwidth) || !std::isfinite(cfreq)) {
+    if (!detail::is_finite(bandwidth) || !detail::is_finite(cfreq)) {
         throw ValidationError(
             "psrio: PSRDADA frequency keywords must be finite");
     }
     double tsamp_us = 0.0;
     if (detail::header_get_real(header, "TSAMP", tsamp_us) < 0 ||
-        !std::isfinite(tsamp_us) || !(tsamp_us > 0.0)) {
+        !detail::is_finite(tsamp_us) || !(tsamp_us > 0.0)) {
         throw ValidationError(
             "psrio: PSRDADA TSAMP must be positive microseconds");
     }
@@ -1531,7 +1548,8 @@ private:
     [[nodiscard]] std::optional<std::string_view> first_string(Keys keys) const;
     [[nodiscard]] std::uint64_t positive_int(Keys keys) const;
     [[nodiscard]] double required_real(Keys keys) const;
-    [[nodiscard]] double coordinate(Keys keys, bool is_ra) const;
+    [[nodiscard]] double coordinate(std::string_view key,
+                                    std::string_view packed_key) const;
 
     detail::HeaderEntries m_entries;
     std::string m_raw;
@@ -1772,8 +1790,11 @@ inline void RingHeader::parse_start(const RingOpenOptions& options) {
     constexpr double kUnixEpochMjd = 40587.0;
     constexpr double kLargestMjd   = 1.0e7;
 
-    const auto mjd = header_real("MJD_START");
+    auto mjd       = header_real("MJD_START");
     const auto utc = header_string("UTC_START");
+    if (!is_craft() && mjd == 0.0) {
+        mjd.reset(); // left unset by the writer
+    }
     if (!mjd && !utc) {
         throw ValidationError(
             "psrio: PSRDADA header missing MJD_START and UTC_START");
@@ -1812,29 +1833,32 @@ inline void RingHeader::parse_start(const RingOpenOptions& options) {
     m_utc = astro::mjd_to_time(m_tstart);
 }
 
-inline double RingHeader::coordinate(Keys keys, bool is_ra) const {
-    const auto text = first_string(keys);
+inline double RingHeader::coordinate(std::string_view key,
+                                     std::string_view packed_key) const {
+    const bool in_degrees = is_craft() && has_key(key);
+    const auto text       = first_string({key, packed_key});
     if (!text) {
         return 0.0;
     }
     const auto value = detail::packed_coordinate(std::string(*text));
     if (!value) {
-        throw ValidationError(fmt::format("psrio: PSRDADA {} is invalid: '{}'",
-                                          *keys.begin(), *text));
+        throw ValidationError(
+            fmt::format("psrio: PSRDADA {} is invalid: '{}'", key, *text));
     }
-    if (!is_craft() || text->find(':') != std::string_view::npos) {
+    if (!in_degrees || text->find(':') != std::string_view::npos) {
         return *value;
     }
+    const bool is_ra = key == "RA";
     if (is_ra ? (*value < 0.0 || *value >= 360.0) : std::abs(*value) > 90.0) {
-        throw ValidationError(fmt::format(
-            "psrio: PSRDADA {} is out of range: '{}'", *keys.begin(), *text));
+        throw ValidationError(
+            fmt::format("psrio: PSRDADA {} is out of range: '{}'", key, *text));
     }
     return astro::deg_to_dms(is_ra ? *value / 15.0 : *value);
 }
 
 inline void RingHeader::parse_pointing() {
-    m_raj           = coordinate({"RA", "SRC_RAJ"}, true);
-    m_dej           = coordinate({"DEC", "SRC_DEJ"}, false);
+    m_raj           = coordinate("RA", "SRC_RAJ");
+    m_dej           = coordinate("DEC", "SRC_DEJ");
     const auto beam = header_int("BEAM").value_or(0);
     if (beam < 0 || beam > std::numeric_limits<int>::max()) {
         throw ValidationError("psrio: PSRDADA BEAM must be >= 0");
@@ -2131,28 +2155,11 @@ RingStream::next_observation(std::optional<std::chrono::milliseconds> timeout,
         return status;
     }
     auto& stream = *m_state;
-    auto* ring   = stream.guard.header();
     std::string text;
-    // Allocated here so that nothing throws while the header page is open.
-    text.reserve(static_cast<std::size_t>(ipcbuf_get_bufsz(ring)));
-    while (true) {
-        const char* page     = nullptr;
-        std::uint64_t nbytes = 0;
-        const auto status =
-            detail::open_header_page(ring, limits, page, nbytes);
-        if (status != WaitStatus::kReady) {
-            return status;
-        }
-        text.assign(page, strnlen(page, static_cast<std::size_t>(nbytes)));
-        detail::clear_page(ring);
-        detail::acknowledge_starts(ring);
-        if (nbytes != 0U) {
-            break;
-        }
-        // A writer can end the header transfer with an empty page.
-        if (ipcbuf_eod(ring) == 0) {
-            throw IoError("psrio: PSRDADA header page is empty");
-        }
+    const auto status =
+        detail::read_header(stream.guard.header(), limits, text);
+    if (status != WaitStatus::kReady) {
+        return status;
     }
     // Set before parsing, so that a rejected header still skips its data.
     stream.needs_drain     = true;

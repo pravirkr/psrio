@@ -7,6 +7,8 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
 #include <ascii_header.h>
@@ -661,6 +663,14 @@ TEST_CASE("RingHeader reads the CRAFT dialect", "[psrdada][header]") {
     CHECK_THROWS_AS(header.header_int("OBS_ID"), FormatError);
     CHECK_THROWS_AS(header.header_real("OBS_ID"), FormatError);
 
+    // SRC_RAJ and SRC_DEJ are packed in either dialect.
+    const auto packed =
+        RingHeader::parse(craft_header("TFBP", 4, 2, 16, 32) +
+                              "SRC_RAJ 123000\nSRC_DEJ -451500\n",
+                          kCraftOptions);
+    CHECK(packed.raj() == 123000.0);
+    CHECK(packed.dej() == -451500.0);
+
     auto plural = craft_header("BPFT", 4, 1, 16, 8);
     plural.replace(plural.find("NBEAM "), 6, "NBEAMS ");
     CHECK(RingHeader::parse(plural, kCraftOptions).nbeams() == 4U);
@@ -710,11 +720,21 @@ TEST_CASE("RingHeader reads the standard dialect", "[psrdada][header]") {
     CHECK(utc.utc_start() == expected_utc());
     CHECK(psrio::astro::mjd_to_time(utc.tstart()) == expected_utc());
     CHECK(utc.beam() == 3);
+    const auto unset =
+        RingHeader::parse(standard_header(4, 3) + "MJD_START 0\n");
+    CHECK(unset.tstart() == utc.tstart());
 }
 
 TEST_CASE("RingHeader rejects unusable headers", "[psrdada][header]") {
     const auto craft = craft_header("TFBP", 4, 2, 16, 32);
     CHECK_THROWS_AS(RingHeader::parse(craft), ValidationError);
+    CHECK_THROWS_WITH(RingHeader::parse(craft),
+                      Catch::Matchers::ContainsSubstring("DORDER") &&
+                          Catch::Matchers::ContainsSubstring("kCraft"));
+    CHECK_THROWS_AS(
+        RingHeader::parse("NCHAN 8\nNPOL 1\nNBIT 8\nTSAMP 64\nCFREQ 1400\n"
+                          "BANDWIDTH -8\nMJD_START 0\n"),
+        ValidationError);
     CHECK_THROWS_AS(RingHeader::parse("", kCraftOptions), ValidationError);
 
     const auto rejects_craft = [](const std::string& text,
@@ -734,9 +754,17 @@ TEST_CASE("RingHeader rejects unusable headers", "[psrdada][header]") {
     rejects_craft(craft,
                   {.dialect = HeaderDialect::kCraft, .allow_multipol = false});
 
-    auto text = standard_header(4, 0);
-    text.replace(text.find("NCHAN 4"), 7, "NCHAN x");
-    CHECK_THROWS_AS(RingHeader::parse(text), FormatError);
+    const auto standard = standard_header(4, 0);
+    const auto rejects  = [&standard](std::string_view from,
+                                      std::string_view into) {
+        auto text = standard;
+        text.replace(text.find(from), from.size(), into);
+        CHECK_THROWS_AS(RingHeader::parse(text), FormatError);
+    };
+    rejects("NCHAN 4", "NCHAN x");
+    rejects("TSAMP 64", "TSAMP inf");
+    rejects("CFREQ 1400", "CFREQ nan");
+    rejects("BANDWIDTH -200", "BANDWIDTH -inf");
 }
 
 TEST_CASE("RingStream leases ring pages in place", "[psrdada][stream]") {
@@ -930,7 +958,7 @@ TEST_CASE("A new reader continues where the last one stopped",
             CHECK(reader.read_block(got.size() / 8U, got) == got.size() / 8U);
             CHECK((copy_of(got) == expected(scan)));
         } else {
-            // Leave partway through, holding a page.
+            // Leave partway through.
             RingStream stream(key);
             PageLease page;
             REQUIRE(stream.next_observation(kPatience) == WaitStatus::kReady);
@@ -1017,6 +1045,8 @@ TEST_CASE("RingStream waits end on timeout, stop flag and signal",
         const auto elapsed = Clock::now() - begin;
         CHECK(elapsed >= milliseconds(45));
         CHECK(elapsed < milliseconds(2000));
+        CHECK(stream.next_observation(milliseconds::min()) ==
+              WaitStatus::kTimeout);
 
         std::atomic<bool> stop{false};
         auto stopper = std::async(std::launch::async, [&stop] {
@@ -1037,8 +1067,18 @@ TEST_CASE("RingStream waits end on timeout, stop flag and signal",
         action.sa_handler = &on_signal;
         REQUIRE(sigaction(SIGUSR1, &action, &previous) == 0);
         std::atomic<bool> returned{false};
+        std::future<void> sender;
+        // Also runs if next_page throws: the sender would never end.
+        const auto finish_signals = [&](const int* /*unused*/) {
+            returned = true;
+            sender.get();
+            sigaction(SIGUSR1, &previous, nullptr);
+        };
+        const int armed = 0;
+        std::unique_ptr<const int, decltype(finish_signals)> guard(
+            &armed, finish_signals);
         // Repeated, since a signal sent before the wait starts is lost.
-        auto sender = std::async(
+        sender = std::async(
             std::launch::async, [&returned, target = pthread_self()] {
                 while (!returned) {
                     std::this_thread::sleep_for(milliseconds(10));
@@ -1047,9 +1087,7 @@ TEST_CASE("RingStream waits end on timeout, stop flag and signal",
             });
         PageLease page;
         const auto status = stream.next_page(page);
-        returned          = true;
-        sender.get();
-        REQUIRE(sigaction(SIGUSR1, &previous, nullptr) == 0);
+        guard.reset();
         // NOLINTEND(misc-include-cleaner)
         CHECK(status == WaitStatus::kInterrupted);
         out.last_page({});
@@ -1133,4 +1171,74 @@ TEST_CASE("RingReader reports the start MJD and coordinates", "[psrdada]") {
     const auto shifted = open("MJD_START 60000.5\nOBS_OFFSET 625002\n")[0];
     CHECK((shifted - 60000.5) * 86400.0 ==
           Catch::Approx(10.000032).margin(2.0e-6));
+}
+
+TEST_CASE("A header being published does not hide the one before it",
+          "[psrdada][stream]") {
+    // ipcbuf_mark_filled counts a page before it posts it. A writer paused
+    // in between leaves the page count one ahead of the full count.
+    const auto style = GENERATE(WriterStyle::kLockPerScan,
+                                WriterStyle::kPersistent, WriterStyle::kClient);
+    const auto ring  = RingPair::create(8, 256, 1);
+    ScanWriter out(ring.key(), style);
+    RingStream stream(key_of(ring));
+    ipcbuf_t view = IPCBUF_INIT;
+    REQUIRE(ipcbuf_connect(&view, ring.key() + 1) == 0);
+    for (int scan = 0; scan < 12; ++scan) {
+        out.scan(standard_header(8, scan), {pattern(256, 0, 0)});
+        ++view.sync->w_buf_curr;
+        const auto status = stream.next_observation(kPatience);
+        --view.sync->w_buf_curr;
+        REQUIRE(status == WaitStatus::kReady);
+        CHECK(stream.header().beam() == scan);
+        REQUIRE((read_scan(stream) == pattern(256, 0, 0)));
+    }
+    ipcbuf_disconnect(&view);
+}
+
+TEST_CASE("RingReader skips an empty header page", "[psrdada]") {
+    const auto ring = RingPair::create(0);
+    const auto put  = [&ring](std::string_view text, std::uint64_t nbytes) {
+        ipcbuf_t header = IPCBUF_INIT;
+        REQUIRE(ipcbuf_connect(&header, ring.key() + 1) == 0);
+        REQUIRE(ipcbuf_lock_write(&header) == 0);
+        char* page = ipcbuf_get_next_write(&header);
+        REQUIRE(page != nullptr);
+        std::memset(page, 0, 4096);
+        std::memcpy(page, text.data(), text.size());
+        CHECK(ipcbuf_mark_filled(&header, nbytes) == 0);
+        header.sync->w_buf_next = header.sync->w_buf_curr;
+        CHECK(ipcbuf_unlock_write(&header) == 0);
+        ipcbuf_disconnect(&header);
+    };
+    put("", 0);
+    put(standard_header(4, 5), 4096);
+    const RingReader source(key_of(ring));
+    CHECK(source.beam() == 5);
+}
+
+TEST_CASE("RingStream corrects the position left by a plain PSRDADA reader",
+          "[psrdada][stream]") {
+    const auto ring = RingPair::create(8, 256, 1);
+    ScanWriter out(ring.key(), WriterStyle::kPersistent);
+    for (int scan = 0; scan < 3; ++scan) {
+        out.scan(standard_header(8, scan), {pattern(256, 0, 0)});
+    }
+    // Attached again, PSRDADA returns the first header once more and stores
+    // a position one short of the pages it has consumed.
+    for (int attach = 0; attach < 2; ++attach) {
+        ipcbuf_t reader = IPCBUF_INIT;
+        REQUIRE(ipcbuf_connect(&reader, ring.key() + 1) == 0);
+        REQUIRE(ipcbuf_lock_read(&reader) == 0);
+        std::uint64_t nbytes = 0;
+        const char* page     = ipcbuf_get_next_read(&reader, &nbytes);
+        REQUIRE(page != nullptr);
+        CHECK(RingHeader::parse(page).beam() == 0);
+        CHECK(ipcbuf_mark_cleared(&reader) == 0);
+        CHECK(ipcbuf_unlock_read(&reader) == 0);
+        ipcbuf_disconnect(&reader);
+    }
+    RingStream stream(key_of(ring));
+    REQUIRE(stream.next_observation(kPatience) == WaitStatus::kReady);
+    CHECK(stream.header().beam() == 2);
 }
