@@ -8,6 +8,7 @@
 #include "psrio/common/types.hpp"
 #include "psrio/detail/baseband_layout.hpp"
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/finite.hpp"
 #include "psrio/detail/mmap.hpp"
 #include "psrio/detail/skip.hpp"
 #include "psrio/header.hpp"
@@ -212,7 +213,7 @@ public:
         out.backend          = string_or("INSTRUMENT", "");
         if (has_key("MJD_START")) {
             try {
-                out.tstart = std::stod(string_or("MJD_START", "0"));
+                out.tstart = finite_number(string_or("MJD_START", "0"));
             } catch (const std::exception&) {
                 throw FormatError("psrio: DADA MJD_START is not a number");
             }
@@ -261,6 +262,15 @@ private:
         return value;
     }
 
+    /// std::stod() that also throws on infinity and NaN.
+    [[nodiscard]] static double finite_number(const std::string& text) {
+        const double value = std::stod(text);
+        if (!::psrio::detail::is_finite(value)) {
+            throw std::invalid_argument("not finite");
+        }
+        return value;
+    }
+
     void store(const std::string& key, std::string_view value) {
         if (is_int_key(key)) {
             try {
@@ -274,7 +284,7 @@ private:
         }
         if (is_real_key(key)) {
             try {
-                m_entries[key] = std::stod(std::string{value});
+                m_entries[key] = finite_number(std::string{value});
             } catch (const std::exception&) {
                 throw FormatError(
                     fmt::format("psrio: DADA key {} is not a number", key));

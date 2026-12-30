@@ -1,6 +1,7 @@
 #pragma once
 
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/finite.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -37,8 +38,8 @@ inline void require_sample_gap(double tstart,
                                double tsamp,
                                double next_tstart,
                                std::string_view path) {
-    if (!(tsamp > 0.0) || !std::isfinite(tsamp) || !std::isfinite(tstart) ||
-        !std::isfinite(next_tstart)) {
+    if (!is_finite(tsamp) || tsamp <= 0.0 || !is_finite(tstart) ||
+        !is_finite(next_tstart)) {
         throw FormatError(fmt::format(
             "psrio: {} needs finite tstart and tsamp to continue a stream",
             path));
@@ -71,9 +72,8 @@ inline void require_split_mjd_gap(std::int64_t imjd1,
                                   double smjd2,
                                   double offs2,
                                   std::string_view path) {
-    if (!(tsamp > 0.0) || !std::isfinite(tsamp) || !std::isfinite(smjd1) ||
-        !std::isfinite(offs1) || !std::isfinite(smjd2) ||
-        !std::isfinite(offs2)) {
+    if (!is_finite(tsamp) || tsamp <= 0.0 || !is_finite(smjd1) ||
+        !is_finite(offs1) || !is_finite(smjd2) || !is_finite(offs2)) {
         throw FormatError(fmt::format(
             "psrio: {} needs finite start time and tsamp to continue a stream",
             path));

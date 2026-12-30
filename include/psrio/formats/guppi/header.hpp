@@ -4,6 +4,7 @@
 #include "psrio/baseband.hpp"
 #include "psrio/detail/endian.hpp"
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/finite.hpp"
 #include "psrio/header.hpp"
 
 #include <algorithm>
@@ -105,7 +106,8 @@ public:
         }
         if (std::holds_alternative<double>(it->second)) {
             const auto value = std::get<double>(it->second);
-            if (!std::isfinite(value) || std::trunc(value) != value) {
+            if (!::psrio::detail::is_finite(value) ||
+                std::trunc(value) != value) {
                 throw FormatError(fmt::format(
                     "psrio: GUPPI key {} is not an integer", upper(key)));
             }
@@ -367,8 +369,8 @@ public:
     /// positive whole `PKTSIZE`.
     [[nodiscard]] std::uint64_t packet_bytes() const {
         const auto size = real_or("PKTSIZE", 0.0);
-        if (!std::isfinite(size) || size <= 0.0 || size >= kMaxPacketBytes ||
-            std::trunc(size) != size) {
+        if (!::psrio::detail::is_finite(size) || size <= 0.0 ||
+            size >= kMaxPacketBytes || std::trunc(size) != size) {
             return 0;
         }
         auto packet       = static_cast<std::uint64_t>(size);
@@ -424,7 +426,13 @@ private:
         }
         const auto* end   = text.c_str() + text.size();
         const auto result = std::from_chars(text.c_str(), end, out);
-        return result.ec == std::errc{} && result.ptr == end;
+        if (result.ec != std::errc{} || result.ptr != end) {
+            return false;
+        }
+        if constexpr (std::is_same_v<T, double>) {
+            return ::psrio::detail::is_finite(out);
+        }
+        return true;
     }
 
     void add_keyword(const std::string& key, std::string value) {

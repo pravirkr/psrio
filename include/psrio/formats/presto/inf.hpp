@@ -2,6 +2,7 @@
 
 #include "psrio/astro.hpp"
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/finite.hpp"
 #include "psrio/header.hpp"
 
 #include <charconv>
@@ -29,6 +30,7 @@ namespace detail {
     return str.substr(first, last - first + 1);
 }
 
+/// @throws FormatError if the value is infinite or NaN.
 [[nodiscard]] inline double parse_double(std::string_view str,
                                          double default_val = 0.0) {
     const auto s = trim_view(str);
@@ -38,7 +40,7 @@ namespace detail {
     double val{0.0};
     // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
     const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
-    if (ec == std::errc{}) {
+    if (ec == std::errc{} && ::psrio::detail::is_finite(val)) {
         return val;
     }
     // Fallback for scientific notation with lowercase/uppercase e or platform
@@ -47,6 +49,10 @@ namespace detail {
     const std::string null_terminated(s);
     val = std::strtod(null_terminated.c_str(), &end_ptr);
     if (end_ptr != null_terminated.c_str()) {
+        if (!::psrio::detail::is_finite(val)) {
+            throw FormatError(
+                fmt::format("psrio: PRESTO .inf value '{}' is not finite", s));
+        }
         return val;
     }
     return default_val;

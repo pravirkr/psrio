@@ -1,6 +1,7 @@
 #pragma once
 
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/finite.hpp"
 #include "psrio/detail/write.hpp"
 #include "psrio/header.hpp"
 
@@ -78,7 +79,7 @@ private:
 inline PrestoTimeSeriesWriter::PrestoTimeSeriesWriter(
     const std::filesystem::path& base_or_dat_path, Header header)
     : m_header(std::move(header)) {
-    if (!(m_header.tsamp > 0.0)) {
+    if (!::psrio::detail::is_finite(m_header.tsamp) || m_header.tsamp <= 0.0) {
         throw ValidationError("psrio: time series tsamp must be positive");
     }
     std::filesystem::path base = base_or_dat_path;

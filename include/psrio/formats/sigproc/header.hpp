@@ -3,6 +3,7 @@
 #include "psrio/astro.hpp"
 #include "psrio/detail/endian.hpp"
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/finite.hpp"
 #include "psrio/detail/rfile.hpp"
 
 #include <algorithm>
@@ -288,6 +289,9 @@ struct FilterbankHeader {
     /// @throws ValidationError if geometry, frequency, tsamp, or data_type
     ///         cannot be read as filterbank data.
     void validate() const;
+
+    /// @throws ValidationError if a time, frequency or DM is infinite or NaN.
+    void require_finite() const;
 
     /// Bytes in one time sample: nifs * nchans * nbits / 8.
     /// @throws ValidationError if that product is not a positive whole number
@@ -916,8 +920,26 @@ inline void FilterbankHeader::note_sample_count() {
                                      *declared_nsamples, in_file, used));
 }
 
+inline void FilterbankHeader::require_finite() const {
+    const auto check = [](double value, std::string_view key) {
+        if (!::psrio::detail::is_finite(value)) {
+            throw ValidationError(
+                fmt::format("psrio: header value {} is not finite", key));
+        }
+    };
+    check(tsamp.value_or(0.0), "tsamp");
+    check(tstart.value_or(0.0), "tstart");
+    check(fch1.value_or(0.0), "fch1");
+    check(foff.value_or(0.0), "foff");
+    check(refdm.value_or(0.0), "refdm");
+    for (const double frequency : frequency_table) {
+        check(frequency, "fchannel");
+    }
+}
+
 inline void FilterbankHeader::validate() const {
     (void)bytes_per_sample();
+    require_finite();
     if (!frequency_table.empty()) {
         if (frequency_table.size() != static_cast<std::size_t>(nchans)) {
             throw ValidationError(
@@ -927,7 +949,7 @@ inline void FilterbankHeader::validate() const {
         throw ValidationError(
             "psrio: header needs fch1 and foff, or a frequency table");
     }
-    if (!tsamp.has_value() || !(*tsamp > 0.0)) {
+    if (!tsamp.has_value() || *tsamp <= 0.0) {
         throw ValidationError("psrio: tsamp must be present and positive");
     }
     if (data_type.has_value() && *data_type != 0 && *data_type != 1) {

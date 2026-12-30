@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.0] - Unreleased
+
+- **PSRDADA `RingStream`**: a reader that stays attached to a ring over many observations and leases its pages without copying.
+  - `next_observation()`, `next_page()`, and `finish_observation()` take an optional timeout and stop flag, return on signals, and can be repeated after an interruption.
+  - `PageLease` returns a slot to the writer when released or destroyed. `data_slots()` gives the slot addresses for GPU registration and `occupancy()` the ring counters.
+  - Works with writers that lock the ring once or for each observation, and with rings that have several readers.
+- **PSRDADA `RingHeader`**: parses multi-beam, multi-polarisation headers in `TF`, `TFBP`, `BPFT`, and `BPTF` order. `HeaderDialect` selects standard or CRAFT keyword units.
+- **PSRDADA `RingReader`**:
+  - `tstart()`, `raj()`, and `dej()` report `MJD_START` (advanced by `OBS_OFFSET`), `RA`, and `DEC` when present.
+  - Fixed a new reader getting an old header when the writer had stayed attached. It now continues where the previous reader stopped and skips the rest of a partly read observation.
+
+- **Infinite and NaN header values**:
+  - Checks for them now also work when a consumer compiles with `-ffast-math`, which disables `std::isfinite` and `std::isnan`.
+  - SIGPROC, PRESTO, GUPPI, and DADA headers with an infinite or NaN time, frequency, or DM are now rejected, as PSRFITS and FBH5 already were.
+
 ## [0.7.7] - 2026-12-29
 
 - **PSRFITS packed raw reads**:

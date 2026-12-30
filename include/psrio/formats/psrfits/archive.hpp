@@ -1,6 +1,7 @@
 #pragma once
 
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/finite.hpp"
 #include "psrio/detail/mjd.hpp"
 #include "psrio/formats/psrfits/fits_writer.hpp"
 #include "psrio/formats/psrfits/table.hpp"
@@ -95,13 +96,13 @@ inline void quantise_with(std::span<const float> amps,
         float value      = 0.0F;
         if (scale.scale != 0.0F) {
             value = std::round(diff / scale.scale);
-        } else if (diff != 0.0F && !std::isnan(diff)) {
+        } else if (diff != 0.0F && !::psrio::detail::is_nan(diff)) {
             value = diff > 0.0F ? kHigh : kLow;
         } else {
             out[bin] = 0;
             continue;
         }
-        if (std::isnan(value)) {
+        if (::psrio::detail::is_nan(value)) {
             out[bin] = 0;
             continue;
         }

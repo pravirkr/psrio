@@ -3,6 +3,7 @@
 #include "psrio/block_source.hpp"
 #include "psrio/common/types.hpp"
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/finite.hpp"
 #include "psrio/detail/parallel.hpp"
 #include "psrio/formats/sigproc/header.hpp"
 #include "psrio/packed.hpp"
@@ -101,7 +102,7 @@ inline void flag_outliers(std::span<const float> data,
 }
 
 inline void check_threshold(double threshold) {
-    if (!std::isfinite(threshold) || threshold <= 0.0) {
+    if (!::psrio::detail::is_finite(threshold) || threshold <= 0.0) {
         throw ValidationError(fmt::format(
             "psrio: clean threshold must be positive, got {}", threshold));
     }

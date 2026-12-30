@@ -4,6 +4,7 @@
 #include "psrio/block_source.hpp"
 #include "psrio/common/types.hpp"
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/finite.hpp"
 #include "psrio/detail/skip.hpp"
 #include "psrio/formats/sigproc/header.hpp"
 #include "psrio/open.hpp"
@@ -98,7 +99,7 @@ inline double read_number(const HighFive::Attribute& attr,
 
 inline int read_int(const HighFive::Attribute& attr, std::string_view name) {
     const double value = read_number(attr, name);
-    if (!std::isfinite(value) || std::trunc(value) != value ||
+    if (!::psrio::detail::is_finite(value) || std::trunc(value) != value ||
         value > static_cast<double>(std::numeric_limits<int>::max()) ||
         value < static_cast<double>(std::numeric_limits<int>::min())) {
         throw FormatError(
@@ -159,7 +160,7 @@ inline std::string read_version(const HighFive::File& file) {
     if (cls == HighFive::DataTypeClass::Float ||
         cls == HighFive::DataTypeClass::Integer) {
         const double value = read_number(attr, "VERSION");
-        if (!std::isfinite(value)) {
+        if (!::psrio::detail::is_finite(value)) {
             throw FormatError(
                 "psrio: HDF5 filterbank VERSION attribute is not finite");
         }
@@ -584,16 +585,16 @@ inline void FilterbankFile::load_header(const std::vector<size_t>& dims,
                                 "nbits");
     }();
 
-    if (!std::isfinite(m_header.tstart)) {
+    if (!::psrio::detail::is_finite(m_header.tstart)) {
         throw ValidationError("psrio: HDF5 tstart must be finite");
     }
-    if (!(m_header.tsamp > 0.0) || !std::isfinite(m_header.tsamp)) {
+    if (!::psrio::detail::is_finite(m_header.tsamp) || m_header.tsamp <= 0.0) {
         throw ValidationError("psrio: HDF5 tsamp must be positive");
     }
-    if (!std::isfinite(m_header.fch1)) {
+    if (!::psrio::detail::is_finite(m_header.fch1)) {
         throw ValidationError("psrio: HDF5 fch1 must be finite");
     }
-    if (m_header.foff == 0.0 || !std::isfinite(m_header.foff)) {
+    if (m_header.foff == 0.0 || !::psrio::detail::is_finite(m_header.foff)) {
         throw ValidationError(
             "psrio: HDF5 foff must be a non-zero finite channel width");
     }
