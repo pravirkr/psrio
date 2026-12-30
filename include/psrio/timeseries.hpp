@@ -4,6 +4,7 @@
 #include "psrio/common/types.hpp"
 #include "psrio/detail/endian.hpp"
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/finite.hpp"
 #include "psrio/detail/mmap.hpp"
 #include "psrio/detail/packed_bits.hpp"
 #include "psrio/detail/skip.hpp"
@@ -587,7 +588,7 @@ inline SigprocTimeSeriesWriter::SigprocTimeSeriesWriter(
     std::filesystem::path path, Header header)
     : m_header(std::move(header)),
       m_path(std::move(path)) {
-    if (!(m_header.tsamp > 0.0)) {
+    if (!detail::is_finite(m_header.tsamp) || m_header.tsamp <= 0.0) {
         throw ValidationError("psrio: time series tsamp must be positive");
     }
     m_header.filename = m_path.string();

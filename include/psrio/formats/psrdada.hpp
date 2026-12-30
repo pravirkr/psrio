@@ -8,6 +8,7 @@
 #include "psrio/common/types.hpp"
 #include "psrio/detail/endian.hpp"
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/finite.hpp"
 #include "psrio/detail/packed_bits.hpp"
 #include "psrio/detail/skip.hpp"
 #include "psrio/packed.hpp"
@@ -16,7 +17,6 @@
 #include <array>
 #include <ascii_header.h>
 #include <atomic>
-#include <bit>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
@@ -286,18 +286,11 @@ inline std::optional<std::int64_t> to_integer(std::string_view text) {
     return value;
 }
 
-/// std::isfinite() that still works under `-ffast-math`, which lets the
-/// compiler assume that every value is finite.
-inline bool is_finite(double value) noexcept {
-    constexpr std::uint64_t kExponent = 0x7FF0'0000'0000'0000;
-    return (std::bit_cast<std::uint64_t>(value) & kExponent) != kExponent;
-}
-
 inline std::optional<double> to_real(const std::string& text) {
     char* end          = nullptr;
     const double value = std::strtod(text.c_str(), &end);
     if (text.empty() || end != text.c_str() + text.size() ||
-        !is_finite(value)) {
+        !::psrio::detail::is_finite(value)) {
         return std::nullopt;
     }
     return value;
@@ -365,10 +358,21 @@ inline WaitStatus wait_full(const ipcbuf_t* ring, const WaitLimits& limits) {
         }
         std::timespec pause{};
         if (slice) {
-            pause.tv_sec  = static_cast<std::time_t>(slice->count() / kNano);
-            pause.tv_nsec = static_cast<long>(slice->count() % kNano);
+            pause.tv_sec = static_cast<std::time_t>(slice->count() / kNano);
+            pause.tv_nsec =
+                static_cast<decltype(pause.tv_nsec)>(slice->count() % kNano);
         }
-        std::array<sembuf, 2> peek{{{IPCBUF_FULL, -1, 0}, {IPCBUF_FULL, 1, 0}}};
+        constexpr sembuf kTake{
+            .sem_num = IPCBUF_FULL,
+            .sem_op  = -1,
+            .sem_flg = 0,
+        };
+        constexpr sembuf kGiveBack{
+            .sem_num = IPCBUF_FULL,
+            .sem_op  = 1,
+            .sem_flg = 0,
+        };
+        std::array peek{kTake, kGiveBack};
         if (semtimedop(ring->semid_data[ring->iread], peek.data(), peek.size(),
                        slice ? &pause : nullptr) == 0) {
             return WaitStatus::kReady;
@@ -499,7 +503,7 @@ inline void acknowledge_starts(const ipcbuf_t* ring) {
     const auto wanted = kStarts - std::min(unread, kStarts);
     for (auto have = ipcbuf_get_sodack_iread(query, ring->iread); have < wanted;
          ++have) {
-        sembuf add{IPCBUF_SODACK, 1, 0};
+        sembuf add{.sem_num = IPCBUF_SODACK, .sem_op = 1, .sem_flg = 0};
         if (semop(ring->semid_data[ring->iread], &add, 1) < 0) {
             throw IoError("psrio: PSRDADA could not acknowledge a header");
         }
@@ -939,13 +943,14 @@ inline void RingReader::parse_header(const char* header) {
 
     const double bandwidth = detail::require_real(header, "BANDWIDTH", "BW");
     const double cfreq     = detail::require_real(header, "CFREQ", "FREQ");
-    if (!detail::is_finite(bandwidth) || !detail::is_finite(cfreq)) {
+    if (!::psrio::detail::is_finite(bandwidth) ||
+        !::psrio::detail::is_finite(cfreq)) {
         throw ValidationError(
             "psrio: PSRDADA frequency keywords must be finite");
     }
     double tsamp_us = 0.0;
     if (detail::header_get_real(header, "TSAMP", tsamp_us) < 0 ||
-        !detail::is_finite(tsamp_us) || !(tsamp_us > 0.0)) {
+        !::psrio::detail::is_finite(tsamp_us) || !(tsamp_us > 0.0)) {
         throw ValidationError(
             "psrio: PSRDADA TSAMP must be positive microseconds");
     }
@@ -2096,7 +2101,7 @@ inline std::vector<RingSlot> RingStream::data_slots() const {
     std::vector<RingSlot> slots;
     slots.reserve(static_cast<std::size_t>(nbufs));
     for (std::uint64_t index = 0; index < nbufs; ++index) {
-        slots.push_back({ring->buffer[index], bufsz});
+        slots.push_back({.data = ring->buffer[index], .bytes = bufsz});
     }
     return slots;
 }
@@ -2118,7 +2123,7 @@ inline RingOccupancy RingStream::occupancy() const noexcept {
 }
 
 inline const RingHeader& RingStream::header() const {
-    if (!has_observation()) {
+    if (!has_observation() || !m_state->header.has_value()) {
         throw ValidationError("psrio: no PSRDADA observation is open");
     }
     return *m_state->header;

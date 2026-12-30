@@ -174,6 +174,7 @@ inline Header Header::from_sigproc(const std::filesystem::path& path) {
 inline Header
 Header::from_sigproc(const formats::sigproc::FilterbankHeader& raw,
                      std::string_view filename) {
+    raw.require_finite();
     Header hdr;
     hdr.filename    = std::string(filename);
     hdr.tsamp       = raw.tsamp.value_or(0.0);

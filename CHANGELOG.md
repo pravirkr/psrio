@@ -13,6 +13,10 @@ All notable changes to this project will be documented in this file.
   - `tstart()`, `raj()`, and `dej()` report `MJD_START` (advanced by `OBS_OFFSET`), `RA`, and `DEC` when present.
   - Fixed a new reader getting an old header when the writer had stayed attached. It now continues where the previous reader stopped and skips the rest of a partly read observation.
 
+- **Infinite and NaN header values**:
+  - Checks for them now also work when a consumer compiles with `-ffast-math`, which disables `std::isfinite` and `std::isnan`.
+  - SIGPROC, PRESTO, GUPPI, and DADA headers with an infinite or NaN time, frequency, or DM are now rejected, as PSRFITS and FBH5 already were.
+
 ## [0.7.7] - 2026-12-29
 
 - **PSRFITS packed raw reads**:

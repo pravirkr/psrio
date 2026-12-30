@@ -1,6 +1,7 @@
 #pragma once
 
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/finite.hpp"
 #include "psrio/detail/mjd.hpp"
 #include "psrio/detail/parallel.hpp"
 #include "psrio/formats/psrfits/stream.hpp"
@@ -98,7 +99,7 @@ dspsr_sample_delay(double dm, double centre, double freq, double rate) {
                                                double rate,
                                                double dm,
                                                bool dedisperse) {
-    if (nchan == 0U || !(rate > 0.0)) {
+    if (nchan == 0U || !::psrio::detail::is_finite(rate) || rate <= 0.0) {
         throw ValidationError("psrio: a band needs channels and a sample rate");
     }
     DspsrBand band;
@@ -522,7 +523,8 @@ struct MultiBandPlan {
     const auto npol     = ref->input_npol();
     const auto pol_type = std::string(ref->pol_type());
     const double ref_bw = ref->bandwidth();
-    if (!(tsamp > 0.0) || ref->nchans() == 0U || ref_bw == 0.0) {
+    if (!::psrio::detail::is_finite(tsamp) || tsamp <= 0.0 ||
+        ref->nchans() == 0U || ref_bw == 0.0) {
         throw FormatError("psrio: sub-band has invalid timing or frequency "
                           "metadata");
     }

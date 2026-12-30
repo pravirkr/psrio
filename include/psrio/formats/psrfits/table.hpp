@@ -2,6 +2,7 @@
 
 #include "psrio/detail/endian.hpp"
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/finite.hpp"
 #include "psrio/detail/rfile.hpp"
 
 #include <algorithm>
@@ -170,7 +171,8 @@ private:
         const auto* end      = buffer.data() + text.size();
         const auto [ptr, ec] = std::from_chars(buffer.data(), end, parsed,
                                                std::chars_format::general);
-        if (ec != std::errc{} || ptr != end || !std::isfinite(parsed)) {
+        if (ec != std::errc{} || ptr != end ||
+            !::psrio::detail::is_finite(parsed)) {
             throw FormatError(fmt::format(
                 "psrio: FITS keyword '{}' is not a numeric value", key));
         }
@@ -765,7 +767,7 @@ inline void load_reals(std::span<const std::byte> cell,
             cell.data() +
             (index * static_cast<std::size_t>(column.element_bytes));
         const double value = load_real(source, column.code);
-        if (!std::isfinite(value)) {
+        if (!::psrio::detail::is_finite(value)) {
             throw FormatError(fmt::format(
                 "psrio: SUBINT column '{}' contains a non-finite value",
                 column.name));

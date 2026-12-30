@@ -8,6 +8,7 @@
 #include "psrio/common/types.hpp"
 #include "psrio/detail/baseband_layout.hpp"
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/finite.hpp"
 #include "psrio/detail/skip.hpp"
 #include "psrio/header.hpp"
 
@@ -1818,7 +1819,7 @@ private:
         // Grid positions stay within +-2^62 so offsets between bands fit.
         constexpr double kLimit = 4611686018427387904.0;
         const auto in_range     = [&](double value) {
-            return std::abs(value) < kLimit; // false for NaN
+            return detail::is_finite(value) && std::abs(value) < kLimit;
         };
         for (const auto start : starts) {
             if (!in_range(static_cast<double>(start))) {
@@ -1851,7 +1852,7 @@ private:
             const auto scale =
                 std::max(std::abs(first.tstart), std::abs(tstart));
             const auto mjd_ulp =
-                std::nextafter(scale, std::numeric_limits<double>::infinity()) -
+                std::nextafter(scale, std::numeric_limits<double>::max()) -
                 scale;
             const auto slack = 0.1 + (2.0 * mjd_ulp * 86400.0 / tsamp);
             const auto offset =

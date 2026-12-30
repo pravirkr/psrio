@@ -5,6 +5,7 @@
 #include "psrio/common/types.hpp"
 #include "psrio/detail/endian.hpp"
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/finite.hpp"
 #include "psrio/detail/packed_bits.hpp"
 #include "psrio/detail/parallel.hpp"
 #include "psrio/detail/skip.hpp"
@@ -117,18 +118,19 @@ struct Config {
         if (nbits != -32) {
             (void)digitiser_mean(nbits);
         }
-        if (!std::isfinite(rescale_seconds) || rescale_seconds < 0.0) {
+        if (!::psrio::detail::is_finite(rescale_seconds) ||
+            rescale_seconds < 0.0) {
             throw ValidationError(fmt::format(
                 "psrio: digifil rescale interval must be finite and >= 0, "
                 "got {}",
                 rescale_seconds));
         }
-        if (!std::isfinite(rescale_clip) || rescale_clip < 0.0) {
+        if (!::psrio::detail::is_finite(rescale_clip) || rescale_clip < 0.0) {
             throw ValidationError(fmt::format(
                 "psrio: digifil rescale clip must be finite and >= 0, got {}",
                 rescale_clip));
         }
-        if (!std::isfinite(scale_fac) || scale_fac == 0.0F) {
+        if (!::psrio::detail::is_finite(scale_fac) || scale_fac == 0.0F) {
             throw ValidationError(fmt::format(
                 "psrio: digifil scale factor must be finite and non-zero, "
                 "got {}",
@@ -137,7 +139,7 @@ struct Config {
         if (gulp.has_value() && *gulp == 0U) {
             throw ValidationError("psrio: digifil gulp must be positive");
         }
-        if (!std::isfinite(max_ram_mb) || max_ram_mb <= 0.0) {
+        if (!::psrio::detail::is_finite(max_ram_mb) || max_ram_mb <= 0.0) {
             throw ValidationError(fmt::format(
                 "psrio: digifil RAM limit must be positive, got {} MB",
                 max_ram_mb));
@@ -171,7 +173,7 @@ decode_options(const Config& config) noexcept {
                                                  int copies,
                                                  std::uint64_t resolution,
                                                  double max_ram_bytes) {
-    if (!std::isfinite(max_ram_bytes) || max_ram_bytes <= 0.0) {
+    if (!::psrio::detail::is_finite(max_ram_bytes) || max_ram_bytes <= 0.0) {
         throw ValidationError("psrio: digifil RAM limit must be positive");
     }
     const double nbyte = ((static_cast<double>(std::abs(nbits_in)) / 8.0) +
@@ -238,7 +240,7 @@ public:
             throw ValidationError(
                 "psrio: rescaler needs at least one column and sample");
         }
-        if (!(clip >= 0.0) || !std::isfinite(clip)) {
+        if (!::psrio::detail::is_finite(clip) || clip < 0.0) {
             throw ValidationError("psrio: rescaler clip must be >= 0");
         }
         if (clip > 0.0) {
@@ -322,7 +324,7 @@ private:
                     const float* values = data + (row * ncols);
                     for (std::size_t col = first; col < last; ++col) {
                         const auto value = static_cast<double>(values[col]);
-                        if (!std::isfinite(value)) {
+                        if (!::psrio::detail::is_finite(values[col])) {
                             continue;
                         }
                         if (clip &&
@@ -366,7 +368,7 @@ private:
             m_offset[col]         = static_cast<float>(-mean);
             if (variance > 0.0) {
                 const auto inv = static_cast<float>(1.0 / std::sqrt(variance));
-                m_scale[col]   = std::isfinite(inv) ? inv : 1.0F;
+                m_scale[col]   = ::psrio::detail::is_finite(inv) ? inv : 1.0F;
             } else {
                 m_scale[col] = 1.0F;
             }
@@ -385,14 +387,14 @@ private:
             m_offset[col]         = static_cast<float>(-mean);
             if (sigma > 0.0) {
                 const auto inv = static_cast<float>(1.0 / sigma);
-                m_scale[col]   = std::isfinite(inv) ? inv : 1.0F;
+                m_scale[col]   = ::psrio::detail::is_finite(inv) ? inv : 1.0F;
             } else {
                 m_scale[col] = 1.0F;
             }
             // A constant channel has no spread to clip against.
             const double half = sigma > 0.0
                                     ? m_clip * sigma
-                                    : std::numeric_limits<double>::infinity();
+                                    : std::numeric_limits<double>::max();
             m_lower[col]      = mean - half;
             m_upper[col]      = mean + half;
         }
@@ -513,7 +515,7 @@ public:
         if (input.nchans == 0U || input.nifs == 0U) {
             throw ValidationError("psrio: digifil input has no channels");
         }
-        if (!(input.tsamp > 0.0)) {
+        if (!::psrio::detail::is_finite(input.tsamp) || input.tsamp <= 0.0) {
             throw ValidationError(
                 "psrio: digifil input tsamp must be positive");
         }

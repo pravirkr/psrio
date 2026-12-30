@@ -70,6 +70,16 @@ target_compile_definitions(
 include(Catch)
 catch_discover_tests(${TARGET_TESTS})
 
+# Header checks must also hold under -ffast-math, which consumers may use. This
+# is a separate program because the flag changes the shared inline functions.
+add_executable(psrio_fast_math_tests ${CMAKE_CURRENT_SOURCE_DIR}/test_finite.cpp)
+target_link_libraries(
+  psrio_fast_math_tests PRIVATE ${PROJECT_NAME}::${PROJECT_NAME} Catch2::Catch2WithMain
+                                psrio_developer_flags
+)
+target_compile_options(psrio_fast_math_tests PRIVATE -ffast-math)
+catch_discover_tests(psrio_fast_math_tests TEST_PREFIX "fast-math: ")
+
 # Standalone header check: compile every public header on its own as a one-line
 # translation unit so missing self-includes fail the build immediately.
 file(
