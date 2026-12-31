@@ -527,6 +527,35 @@ TEST_CASE("HDF5 filterbank reads uint16 and uint32 samples", "[hdf5]") {
     CHECK(wide_floats[1] == 20.0F);
 }
 
+TEST_CASE("HDF5 filterbank reads integer samples of a flipped band", "[hdf5]") {
+    constexpr std::size_t kNTime  = 2;
+    constexpr std::size_t kNBeams = 2;
+    constexpr std::size_t kNChans = 3;
+    const auto check              = []<typename T>(T scale, int nbits) {
+        const TempFile file(".h5");
+        std::vector<T> cube(kNTime * kNBeams * kNChans);
+        for (std::size_t i = 0; i < cube.size(); ++i) {
+            cube[i] = static_cast<T>(i * scale);
+        }
+        HeaderSpec spec;
+        spec.nbits = nbits;
+        write_filterbank(file.path(), kNTime, kNBeams, kNChans, spec, cube);
+
+        FilterbankFile source(file.path(), 1);
+        CHECK(source.read_samples<T>(1) ==
+              std::vector<T>(cube.begin() + 3, cube.begin() + 6));
+        source.set_fswap(true);
+        CHECK(source.read_samples<T>(5) ==
+              std::vector<T>{cube[11], cube[10], cube[9]});
+        CHECK(source.read_samples<T>(1).empty());
+        std::vector<T> wrong(kNChans + 1);
+        CHECK_THROWS_AS(source.read_samples(1, std::span<T>(wrong)),
+                        psrio::ValidationError);
+    };
+    check(std::uint8_t{20}, 8);
+    check(std::uint16_t{1000}, 16);
+}
+
 TEST_CASE("HDF5 filterbank missing tsamp throws", "[hdf5]") {
     const TempFile file(".h5");
     HeaderSpec spec;

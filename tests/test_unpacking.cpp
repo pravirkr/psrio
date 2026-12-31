@@ -8,7 +8,6 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 
 TEST_CASE("endian swap round-trips 32-bit values", "[endian]") {
     constexpr std::uint32_t kValue = 0x01020304U;
@@ -25,37 +24,20 @@ TEST_CASE("little-endian loads keep host values on this machine", "[endian]") {
     }
 }
 
-TEST_CASE("8-bit unpack maps bytes to floats", "[unpack]") {
-    const std::array<std::uint8_t, 4> input{0, 1, 127, 255};
-    std::array<float, 4> output{};
-    psrio::detail::unpack_8bit_to_float(input, output);
-    REQUIRE(output.at(0) == 0.0F);
-    REQUIRE(output.at(1) == 1.0F);
-    REQUIRE(output.at(2) == 127.0F);
-    REQUIRE(output.at(3) == 255.0F);
-}
-
-TEST_CASE("8-bit unpack rejects a short destination", "[unpack]") {
-    const std::array<std::uint8_t, 2> input{1, 2};
-    std::array<float, 1> output{};
-    REQUIRE_THROWS_AS(psrio::detail::unpack_8bit_to_float(input, output),
-                      std::invalid_argument);
-}
-
 TEST_CASE("sub-byte unpack is least-significant field first", "[unpack]") {
     const std::array<std::byte, 1> packed{std::byte{0x81}};
     std::array<std::uint8_t, 8> bits{};
-    psrio::detail::unpack_lsb<std::uint8_t>(packed, bits, 1);
+    psrio::detail::unpack_sub_byte<std::uint8_t>(packed, bits, 1);
     REQUIRE(bits == std::array<std::uint8_t, 8>{1, 0, 0, 0, 0, 0, 0, 1});
 
     const std::array<std::byte, 1> two_bit{std::byte{0xE4}};
     std::array<std::uint8_t, 4> pairs{};
-    psrio::detail::unpack_lsb<std::uint8_t>(two_bit, pairs, 2);
+    psrio::detail::unpack_sub_byte<std::uint8_t>(two_bit, pairs, 2);
     REQUIRE(pairs == std::array<std::uint8_t, 4>{0, 1, 2, 3});
 
     const std::array<std::byte, 1> four_bit{std::byte{0xAB}};
     std::array<float, 2> nibbles{};
-    psrio::detail::unpack_lsb<float>(four_bit, nibbles, 4);
+    psrio::detail::unpack_sub_byte<float>(four_bit, nibbles, 4);
     REQUIRE(nibbles.at(0) == 11.0F);
     REQUIRE(nibbles.at(1) == 10.0F);
 }

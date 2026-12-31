@@ -866,17 +866,6 @@ inline std::span<const std::byte> read_cell(const Source& file,
     return buffer;
 }
 
-/// View of the cell of @p column in @p row of an in-memory file.
-[[nodiscard]] inline std::span<const std::byte>
-column_cell(std::span<const std::byte> file,
-            const ParsedTable& table,
-            std::uint64_t row,
-            const Column& column) {
-    const auto range = locate_cell(Source(file), table, row, column);
-    return file.subspan(static_cast<std::size_t>(range.offset),
-                        static_cast<std::size_t>(range.nbytes));
-}
-
 [[nodiscard]] inline std::vector<int> parse_tdim(std::string_view text) {
     text = trim(text);
     if (!text.empty() && text.front() == '(' && text.back() == ')') {

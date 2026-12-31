@@ -18,6 +18,8 @@
 #include <psrio/detail/exceptions.hpp>
 #include <psrio/detail/finite.hpp>
 #include <psrio/detail/mmap.hpp>
+#include <psrio/detail/rfile.hpp>
+#include <psrio/detail/sample_time.hpp>
 #include <psrio/formats/dada.hpp>
 #include <psrio/formats/guppi.hpp>
 #include <psrio/formats/psrfits.hpp>
@@ -188,7 +190,7 @@ void sigproc_fields(Fields& fields,
     }
     fields.add("tsamp", "Sample time (s)", h.tsamp);
     fields.add("nsamples", "Number of samples", nsamples);
-    if (h.tsamp) {
+    if (h.tsamp && psrio::detail::has_sample_time(*h.tsamp)) {
         fields.add("tobs", "Observation length (s)",
                    static_cast<double>(nsamples) * *h.tsamp);
     }
@@ -363,10 +365,6 @@ std::string lower(std::string_view text) {
     return out;
 }
 
-bool has_sample_time(double tsamp) {
-    return psrio::detail::is_finite(tsamp) && tsamp > 0.0;
-}
-
 /// Samples that fit in the data section, 0 when the geometry is not usable.
 std::uint64_t header_nsamples(const sigproc::FilterbankHeader& h) {
     if (h.nchans < 1 || h.nifs < 1 || h.nbits < 1 || h.nbits > 32) {
@@ -389,7 +387,7 @@ bool header_only_fields(Fields& fields,
         formats::dada::DadaHeader header;
         header.parse(file.bytes());
         const auto parsed = header.to_baseband_header();
-        if (has_sample_time(parsed.tsamp)) {
+        if (psrio::detail::has_sample_time(parsed.tsamp)) {
             return false;
         }
         baseband_fields(fields, parsed, "DADA");
@@ -398,7 +396,7 @@ bool header_only_fields(Fields& fields,
     if (ext == ".raw" || ext == ".guppi") {
         const auto parsed = formats::guppi::GuppiReader::first_header(path)
                                 .to_baseband_header();
-        if (has_sample_time(parsed.tsamp)) {
+        if (psrio::detail::has_sample_time(parsed.tsamp)) {
             return false;
         }
         baseband_fields(fields, parsed, "GUPPI");
@@ -411,7 +409,7 @@ bool header_only_fields(Fields& fields,
             return false;
         }
         const auto parsed = Header::from_inffile(inf_path);
-        if (has_sample_time(parsed.tsamp)) {
+        if (psrio::detail::has_sample_time(parsed.tsamp)) {
             return false;
         }
         presto_fields(fields, parsed);
@@ -421,10 +419,9 @@ bool header_only_fields(Fields& fields,
         open_detail::looks_like_hdf5(path)) {
         return false;
     }
-    const psrio::detail::MappedFile file(path);
     const auto parsed =
-        sigproc::FilterbankHeader::parse(file.bytes(), path.string());
-    if (has_sample_time(parsed.tsamp.value_or(0.0))) {
+        sigproc::FilterbankHeader::read(psrio::detail::ReadFile(path));
+    if (psrio::detail::has_sample_time(parsed.tsamp.value_or(0.0))) {
         return false;
     }
     sigproc_fields(fields, parsed, header_nsamples(parsed), "SIGPROC");

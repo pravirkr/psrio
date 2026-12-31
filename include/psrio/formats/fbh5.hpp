@@ -470,6 +470,10 @@ private:
         return 0;
     }
 
+    /// Read converted to T by HDF5; read_samples() checks the sample type.
+    template <typename T>
+    std::uint64_t read_values(std::uint64_t count, std::span<T> dest);
+
     void load(const std::filesystem::path& path);
     void load_header(const std::vector<size_t>& dims,
                      const std::filesystem::path& path);
@@ -828,8 +832,9 @@ inline std::uint64_t FilterbankFile::read_block(std::uint64_t count,
     return to_read;
 }
 
-inline std::uint64_t FilterbankFile::read_samples(std::uint64_t count,
-                                                  std::span<float> dest) {
+template <typename T>
+inline std::uint64_t FilterbankFile::read_values(std::uint64_t count,
+                                                 std::span<T> dest) {
     if (count > 0U &&
         m_header.nchans > (std::numeric_limits<std::uint64_t>::max() / count)) {
         throw ValidationError("psrio: requested sample block is too large");
@@ -876,6 +881,11 @@ inline std::uint64_t FilterbankFile::read_samples(std::uint64_t count,
     }
     m_sample += to_read;
     return to_read;
+}
+
+inline std::uint64_t FilterbankFile::read_samples(std::uint64_t count,
+                                                  std::span<float> dest) {
+    return read_values(count, dest);
 }
 
 inline std::uint64_t
@@ -885,52 +895,7 @@ FilterbankFile::read_samples(std::uint64_t count,
         throw ValidationError(
             "psrio: uint8_t output requires uint8 sample type");
     }
-    if (count > 0U &&
-        m_header.nchans > (std::numeric_limits<std::uint64_t>::max() / count)) {
-        throw ValidationError("psrio: requested sample block is too large");
-    }
-    const auto expected = count * m_header.nchans;
-    if (expected != dest.size()) {
-        throw ValidationError(fmt::format(
-            "psrio: destination has {} values but the request needs {}",
-            dest.size(), expected));
-    }
-    if (m_sample > m_header.nsamples) {
-        throw ValidationError(
-            "psrio: reader cursor is past the readable samples");
-    }
-    const auto to_read = std::min(count, m_header.nsamples - m_sample);
-    if (to_read == 0U) {
-        return 0;
-    }
-    try {
-        const HighFive::SilenceHDF5 silence;
-        const auto selection = m_dataset->select(
-            HighFive::HyperSlab(HighFive::RegularHyperSlab(
-                {
-                    static_cast<size_t>(m_sample),
-                    static_cast<size_t>(m_beam_index),
-                    0,
-                },
-                {
-                    static_cast<size_t>(to_read),
-                    1,
-                    static_cast<size_t>(m_header.nchans),
-                })),
-            HighFive::DataSpace(
-                {static_cast<size_t>(to_read * m_header.nchans)}));
-        selection.read_raw(dest.data());
-    } catch (const std::exception& e) {
-        throw IoError(
-            fmt::format("psrio: HDF5 filterbank read failed: {}", e.what()));
-    }
-    if (m_apply_fswap) {
-        reverse_unpacked_channels(
-            dest.first(static_cast<std::size_t>(to_read * m_header.nchans)),
-            to_read, m_header.nchans);
-    }
-    m_sample += to_read;
-    return to_read;
+    return read_values(count, dest);
 }
 
 inline std::uint64_t
@@ -940,52 +905,7 @@ FilterbankFile::read_samples(std::uint64_t count,
         throw ValidationError(
             "psrio: uint16_t output requires uint16 sample type");
     }
-    if (count > 0U &&
-        m_header.nchans > (std::numeric_limits<std::uint64_t>::max() / count)) {
-        throw ValidationError("psrio: requested sample block is too large");
-    }
-    const auto expected = count * m_header.nchans;
-    if (expected != dest.size()) {
-        throw ValidationError(fmt::format(
-            "psrio: destination has {} values but the request needs {}",
-            dest.size(), expected));
-    }
-    if (m_sample > m_header.nsamples) {
-        throw ValidationError(
-            "psrio: reader cursor is past the readable samples");
-    }
-    const auto to_read = std::min(count, m_header.nsamples - m_sample);
-    if (to_read == 0U) {
-        return 0;
-    }
-    try {
-        const HighFive::SilenceHDF5 silence;
-        const auto selection = m_dataset->select(
-            HighFive::HyperSlab(HighFive::RegularHyperSlab(
-                {
-                    static_cast<size_t>(m_sample),
-                    static_cast<size_t>(m_beam_index),
-                    0,
-                },
-                {
-                    static_cast<size_t>(to_read),
-                    1,
-                    static_cast<size_t>(m_header.nchans),
-                })),
-            HighFive::DataSpace(
-                {static_cast<size_t>(to_read * m_header.nchans)}));
-        selection.read_raw(dest.data());
-    } catch (const std::exception& e) {
-        throw IoError(
-            fmt::format("psrio: HDF5 filterbank read failed: {}", e.what()));
-    }
-    if (m_apply_fswap) {
-        reverse_unpacked_channels(
-            dest.first(static_cast<std::size_t>(to_read * m_header.nchans)),
-            to_read, m_header.nchans);
-    }
-    m_sample += to_read;
-    return to_read;
+    return read_values(count, dest);
 }
 
 inline std::uint64_t FilterbankFile::read_bytes(std::uint64_t nbytes,

@@ -461,16 +461,6 @@ private:
         return 8U / static_cast<std::uint64_t>(m_raw_sigproc.nbits);
     }
 
-    [[nodiscard]] std::uint64_t payload_offset(std::uint64_t sample) const {
-        if (m_is_presto) {
-            return sample * sizeof(float);
-        }
-        if (!is_sub_byte()) {
-            return sample * bytes_per_sample();
-        }
-        return (sample * static_cast<std::uint64_t>(m_raw_sigproc.nbits)) / 8U;
-    }
-
     [[nodiscard]] std::uint64_t payload_bytes(std::uint64_t count) const {
         if (!is_sub_byte()) {
             return count * bytes_per_sample();

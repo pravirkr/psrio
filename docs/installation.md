@@ -30,7 +30,7 @@
 CPMAddPackage(
   NAME psrio
   GITHUB_REPOSITORY pravirkr/psrio
-  GIT_TAG v0.7.7  # Or a specific tag/branch/commit
+  GIT_TAG v0.8.0  # Or a specific tag/branch/commit
 )
 
 target_link_libraries(my_target PRIVATE psrio::psrio)
@@ -46,7 +46,7 @@ include(FetchContent)
 FetchContent_Declare(
   psrio
   GIT_REPOSITORY https://github.com/pravirkr/psrio.git
-  GIT_TAG v0.7.7  # Or a specific tag/branch/commit
+  GIT_TAG v0.8.0  # Or a specific tag/branch/commit
 )
 
 FetchContent_MakeAvailable(psrio)
@@ -79,7 +79,7 @@ target_link_libraries(my_target PRIVATE psrio::psrio)
 FBH5 and PSRDADA stay out of `<psrio/psrio.hpp>` unless explicitly enabled:
 
 - `-DPSRIO_WITH_HDF5=ON` — provides target `psrio::fbh5` (`#include <psrio/formats/fbh5.hpp>`).
-- `-DPSRIO_WITH_PSRDADA=ON` — provides target `psrio::psrdada` (`#include <psrio/formats/psrdada.hpp>`).
+- `-DPSRIO_WITH_PSRDADA=ON` — provides target `psrio::psrdada` (`#include <psrio/formats/psrdada.hpp>`). See [psrdada.md](psrdada.md).
 
 ---
 
