@@ -371,8 +371,12 @@ public:
         return "Unknown";
     }
 
-    [[nodiscard]] double raj() const noexcept { return m_header.src_raj; }
-    [[nodiscard]] double dej() const noexcept { return m_header.src_dej; }
+    [[nodiscard]] double raj() const noexcept {
+        return ::psrio::detail::known(m_header.src_raj).value_or(0.0);
+    }
+    [[nodiscard]] double dej() const noexcept {
+        return ::psrio::detail::known(m_header.src_dej).value_or(0.0);
+    }
 
     [[nodiscard]] double fch1() const noexcept { return m_header.fch1; }
     [[nodiscard]] double foff() const noexcept { return m_header.foff; }
@@ -499,7 +503,14 @@ inline FilterbankFile::FilterbankFile(const std::filesystem::path& path,
         throw IoError(
             fmt::format("psrio: failed to open HDF5 filterbank {}", native));
     }
-    load(path);
+    try {
+        load(path);
+    } catch (const Error&) {
+        throw;
+    } catch (const std::exception& error) {
+        throw FormatError(fmt::format(
+            "psrio: cannot read HDF5 filterbank {}: {}", native, error.what()));
+    }
 }
 
 inline void FilterbankFile::load(const std::filesystem::path& path) {

@@ -8,21 +8,30 @@
 #include "psrio/digifil.hpp"
 #include "psrio/formats/dada.hpp"
 #include "psrio/formats/guppi/header.hpp"
+#include "psrio/formats/memory.hpp"
 #include "psrio/formats/presto/inf.hpp"
 #include "psrio/formats/psrfits/table.hpp"
 #include "psrio/formats/sigproc/header.hpp"
+#include "psrio/formats/sigproc/reader.hpp"
+#include "psrio/formats/sigproc/stream.hpp"
 #include "psrio/header.hpp"
+#include "psrio/timeseries.hpp"
 #include "sigproc_bytes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fmt/format.h>
+#include <fstream>
+#include <ios>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <vector>
 
 using psrio::FormatError;
@@ -175,10 +184,99 @@ TEST_CASE("Headers with infinite or NaN values are rejected", "[finite]") {
         CHECK_THROWS_AS(
             require_split_mjd_gap(1, value, 0.0, 1, 1.0, 1, 1.0, 0.0, "t"),
             FormatError);
+        // Finite, but the gap and the file length are both infinite.
+        const double huge = number("1e308");
+        CHECK_THROWS_AS(
+            require_split_mjd_gap(0, 0.0, 0.0, 100, huge, 0, huge, huge, "t"),
+            FormatError);
     }
     SECTION("digifil options") {
         psrio::digifil::Config config;
         config.rescale_clip = number(bad);
         CHECK_THROWS_AS(config.validate(), ValidationError);
     }
+}
+
+TEST_CASE("An unknown pointing or period is not an error", "[finite]") {
+    using psrio::formats::sigproc::FilterbankHeader;
+    using psrio::formats::sigproc::FilterbankReader;
+    using psrio::formats::sigproc::FilterbankStream;
+    const std::string bad = GENERATE("nan", "inf", "-inf");
+    const auto file       = [](const std::string& value, double tstart) {
+        psrio::test::SigprocBytes bytes;
+        bytes.string("HEADER_START");
+        bytes.key_i32("nchans", 1);
+        bytes.key_i32("nbits", 8);
+        bytes.key_f64("tsamp", 1.0);
+        bytes.key_f64("tstart", tstart);
+        bytes.key_f64("fch1", 1400.0);
+        bytes.key_f64("foff", -1.0);
+        for (const auto* key :
+             {"src_raj", "src_dej", "az_start", "za_start", "period"}) {
+            bytes.key_f64(key, number(value));
+        }
+        bytes.string("HEADER_END");
+        bytes.out.resize(bytes.out.size() + 8U);
+        return bytes.out;
+    };
+    const auto raw = FilterbankHeader::parse(file(bad, 60000.0), "test");
+    // The raw header keeps what the file says.
+    REQUIRE(raw.src_raj.has_value());
+    CHECK_FALSE(is_finite(*raw.src_raj));
+    CHECK(raw.ra_string().empty());
+    CHECK(raw.dec_string().empty());
+    CHECK_FALSE(raw.ra_hours().has_value());
+    CHECK_FALSE(raw.dec_degrees().has_value());
+
+    const auto header = psrio::Header::from_sigproc(raw, "test");
+    for (const double value : {header.raj, header.dej, header.az_start,
+                               header.za_start, header.period}) {
+        CHECK(is_finite(value));
+        CHECK(value == 0.0);
+    }
+    CHECK(header.ra.empty());
+
+    const auto dir = std::filesystem::temp_directory_path() /
+                     fmt::format("psrio-unknown-{}", ::getpid());
+    std::filesystem::create_directories(dir);
+    const std::array<std::filesystem::path, 2> paths{dir / "a.fil",
+                                                     dir / "b.fil"};
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        const auto bytes =
+            file(bad, 60000.0 + (static_cast<double>(i) * 8.0 / 86400.0));
+        std::ofstream out(paths[i], std::ios::binary);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    const FilterbankReader reader(paths[0]);
+    CHECK((is_finite(reader.raj()) && is_finite(reader.dej())));
+    const FilterbankStream stream(paths);
+    CHECK(stream.nsamples() == 16U);
+    CHECK((is_finite(stream.raj()) && is_finite(stream.dej())));
+    std::filesystem::rename(paths[0], dir / "a.tim");
+    const psrio::TimeSeriesReader series(dir / "a.tim");
+    CHECK((is_finite(series.raj()) && is_finite(series.dej())));
+    std::filesystem::remove_all(dir);
+
+    psrio::MemoryInfo info;
+    info.nchans = 1;
+    info.tsamp  = 1.0;
+    info.raj    = number(bad);
+    info.dej    = number(bad);
+    const psrio::MemoryBlock block(info, std::vector<std::byte>(1));
+    CHECK((is_finite(block.raj()) && is_finite(block.dej())));
+}
+
+TEST_CASE("A MemoryBlock needs a positive sample time", "[finite][memory]") {
+    psrio::MemoryInfo info;
+    info.nchans = 1;
+    for (const auto* text : {"0", "-1", "nan", "inf"}) {
+        CAPTURE(text);
+        info.tsamp = number(text);
+        CHECK_THROWS_AS(psrio::MemoryBlock(info, std::vector<std::byte>(1)),
+                        ValidationError);
+    }
+    info.tsamp = 1.0;
+    CHECK_NOTHROW(psrio::MemoryBlock(info, std::vector<std::byte>(1)));
 }

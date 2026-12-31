@@ -10,12 +10,14 @@
 #include "psrio/detail/exceptions.hpp"
 #include "psrio/detail/finite.hpp"
 #include "psrio/detail/mmap.hpp"
+#include "psrio/detail/sample_time.hpp"
 #include "psrio/detail/skip.hpp"
 #include "psrio/header.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -25,9 +27,12 @@
 #include <filesystem>
 #include <fmt/format.h>
 #include <map>
+#include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -194,8 +199,8 @@ public:
         out.nchan  = static_cast<std::uint64_t>(
             has_key("NCHAN") ? require_positive("NCHAN") : 1);
         out.nants = 1;
-        out.nbit  = static_cast<int>(int_or("NBIT", std::int64_t{8}));
-        out.ndim  = static_cast<int>(int_or("NDIM", std::int64_t{1}));
+        out.nbit  = narrow_int("NBIT", std::int64_t{8});
+        out.ndim  = narrow_int("NDIM", std::int64_t{1});
         if (out.ndim != 1 && out.ndim != 2) {
             throw ValidationError("psrio: DADA NDIM must be 1 or 2");
         }
@@ -262,20 +267,66 @@ private:
         return value;
     }
 
-    /// std::stod() that also throws on infinity and NaN.
-    [[nodiscard]] static double finite_number(const std::string& text) {
-        const double value = std::stod(text);
-        if (!::psrio::detail::is_finite(value)) {
-            throw std::invalid_argument("not finite");
+    [[nodiscard]] int narrow_int(const char* key, std::int64_t fallback) const {
+        const auto value = int_or(key, fallback);
+        if (!std::in_range<int>(value)) {
+            throw FormatError(
+                fmt::format("psrio: DADA {} {} is out of range", key, value));
+        }
+        return static_cast<int>(value);
+    }
+
+    /// First word of @p text without a leading `+`. PSRDADA reads values the
+    /// same way, so a unit or remark may follow.
+    [[nodiscard]] static std::string_view first_word(std::string_view text) {
+        text = trim(text);
+        text = text.substr(0, text.find_first_of(" \t\r"));
+        if (text.starts_with('+') && !text.starts_with("+-")) {
+            text.remove_prefix(1);
+        }
+        return text;
+    }
+
+    template <typename T>
+    [[nodiscard]] static std::optional<T> parse_word(std::string_view word) {
+        T value{};
+        const auto* const end = word.data() + word.size();
+        // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
+        const auto [ptr, ec] = std::from_chars(word.data(), end, value);
+        if (word.empty() || ec != std::errc{} || ptr != end) {
+            return std::nullopt;
         }
         return value;
+    }
+
+    /// @throws std::invalid_argument unless the first word is a finite number.
+    [[nodiscard]] static double finite_number(std::string_view text) {
+        const auto value = parse_word<double>(first_word(text));
+        if (!value || !::psrio::detail::is_finite(*value)) {
+            throw std::invalid_argument("not a finite number");
+        }
+        return *value;
+    }
+
+    /// A whole number, also when written as `8.0` or `2.56e9`.
+    /// @throws std::invalid_argument for anything else.
+    [[nodiscard]] static std::int64_t whole_number(std::string_view text) {
+        if (const auto value = parse_word<std::int64_t>(first_word(text))) {
+            return *value;
+        }
+        const double value = finite_number(text);
+        // Above 2^53 a double no longer holds every integer.
+        constexpr double kLargest = 9007199254740992.0;
+        if (std::abs(value) > kLargest || std::trunc(value) != value) {
+            throw std::invalid_argument("not an integer");
+        }
+        return static_cast<std::int64_t>(value);
     }
 
     void store(const std::string& key, std::string_view value) {
         if (is_int_key(key)) {
             try {
-                m_entries[key] =
-                    static_cast<std::int64_t>(std::stoll(std::string{value}));
+                m_entries[key] = whole_number(value);
             } catch (const std::exception&) {
                 throw FormatError(
                     fmt::format("psrio: DADA key {} is not an integer", key));
@@ -284,7 +335,7 @@ private:
         }
         if (is_real_key(key)) {
             try {
-                m_entries[key] = finite_number(std::string{value});
+                m_entries[key] = finite_number(value);
             } catch (const std::exception&) {
                 throw FormatError(
                     fmt::format("psrio: DADA key {} is not a number", key));
@@ -712,6 +763,7 @@ private:
             m_header.filename.empty() ? path.string() : m_header.filename;
         auto built     = header.to_baseband_header();
         built.filename = filename;
+        detail::require_sample_time(built.tsamp, path.string());
         if (m_segments.empty()) {
             m_header               = std::move(built);
             m_header.nsamples      = 0;
@@ -752,6 +804,10 @@ private:
                     "psrio: DADA FILE_SIZE extends past the end of the file");
             }
             if (dec == file_size || dec > rest) {
+                if (dec < hdr_bytes) {
+                    throw FormatError("psrio: DADA FILE_SIZE is larger than "
+                                      "the payload in the file");
+                }
                 raw = dec - hdr_bytes;
             } else if (dec == rest) {
                 raw = dec;

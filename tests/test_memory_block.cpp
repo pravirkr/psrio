@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <memory>
 #include <span>
 #include <string>
 #include <utility>
@@ -196,6 +197,7 @@ void check_memory_fswap(int nbits, psrio::BitOrder order) {
     info.nifs                      = 2;
     info.nbits                     = nbits;
     info.bit_order                 = order;
+    info.tsamp                     = 1.0e-3;
     constexpr std::uint64_t kSamps = 4;
     const auto values              = kSamps * info.nchans * info.nifs;
     std::vector<std::byte> payload;
@@ -251,4 +253,71 @@ TEST_CASE("MemoryBlock read_samples honours set_fswap for every bit depth",
             }
         }
     }
+}
+
+TEST_CASE("A copied MemoryBlock owns its samples", "[memory]") {
+    psrio::MemoryInfo info;
+    info.nchans = 2;
+    info.tsamp  = 1.0e-3;
+    auto original =
+        std::make_unique<psrio::MemoryBlock>(info, std::vector<std::byte>{
+                                                       std::byte{1},
+                                                       std::byte{2},
+                                                       std::byte{3},
+                                                       std::byte{4},
+                                                   });
+    original->seek(1);
+    const auto* source = original->view_block(1).data();
+    original->seek(1);
+
+    psrio::MemoryBlock copied(*original);
+    psrio::MemoryBlock assigned(info, std::vector<std::byte>(2));
+    assigned = *original;
+    original.reset();
+
+    for (auto* block : {&copied, &assigned}) {
+        CHECK(block->tell() == 1U);
+        CHECK(block->nsamples() == 2U);
+        const auto view = block->view_block(1);
+        CHECK(view.data() != source);
+        CHECK(view[0] == std::byte{3});
+        CHECK(view[1] == std::byte{4});
+    }
+
+    const psrio::MemoryBlock moved(std::move(copied));
+    auto again = moved;
+    again.rewind();
+    CHECK(again.read_samples<float>(2) ==
+          std::vector<float>{1.0F, 2.0F, 3.0F, 4.0F});
+
+    // A copy of a view still looks at the caller's bytes.
+    const std::vector<std::byte> bytes(4, std::byte{7});
+    const psrio::MemoryBlock view(info, std::span<const std::byte>(bytes));
+    auto shared = view;
+    CHECK(shared.view_block(1).data() == bytes.data());
+}
+
+TEST_CASE("An int8 MemoryBlock keeps its sign in a SIGPROC header",
+          "[memory][block]") {
+    psrio::MemoryInfo info;
+    info.nchans         = 2;
+    info.tsamp          = 1.0e-3;
+    info.fch1           = 1400.0;
+    info.foff           = -1.0;
+    info.samples_signed = true;
+    const std::vector<std::byte> bytes{std::byte{0xFF}, std::byte{0x02}};
+    const auto header = psrio::sigproc_header_of(
+        psrio::BlockSource(psrio::MemoryBlock(info, bytes)));
+    CHECK(header.samples_are_signed());
+
+    auto file = header.to_bytes();
+    file.insert(file.end(), bytes.begin(), bytes.end());
+    const TempFile path(file);
+    psrio::formats::sigproc::FilterbankReader reader(path.path());
+    CHECK(reader.read_samples<float>(1) == std::vector<float>{-1.0F, 2.0F});
+
+    info.samples_signed = false;
+    CHECK_FALSE(psrio::sigproc_header_of(
+                    psrio::BlockSource(psrio::MemoryBlock(info, bytes)))
+                    .signed_data.has_value());
 }

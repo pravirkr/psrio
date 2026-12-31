@@ -1,6 +1,7 @@
 #include "cli.hpp"
 #include "cutout_fixture.hpp"
 #include "psrfits_bytes.hpp"
+#include "sigproc_bytes.hpp"
 
 #ifdef PSRIO_CLI_HAS_DMT
 #include <dmt/algorithms/ddmt.hpp>
@@ -15,6 +16,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fmt/format.h>
 #include <fstream>
@@ -1090,4 +1092,60 @@ TEST_CASE("psrio digifil supports globs, file lists, verbose progress, and "
         {"digifil", (dir.path() / "nope_*.sf").string(), "-o", dir / "x.fil"});
     CHECK(bad_glob.code != 0);
     CHECK(bad_glob.err.find("matched no files") != std::string::npos);
+}
+
+TEST_CASE("psrio inspect shows a file without a sample time",
+          "[cli][inspect]") {
+    const TempDir dir;
+    const auto write = [&dir](const std::string& name,
+                              const std::string& bytes) {
+        const auto path = dir / name;
+        std::ofstream(path, std::ios::binary) << bytes;
+        return path;
+    };
+    const auto check = [](const std::string& path, const std::string& key,
+                          const std::string& value) {
+        CAPTURE(path);
+        const auto result = psrio_run({"inspect", path, "-k", key});
+        require_ok(result);
+        CHECK(result.out == value + "\n");
+        CHECK(result.err.find("no positive sample time") != std::string::npos);
+        // Its samples still cannot be read.
+        if (key == "nsamples") {
+            CHECK(psrio_run({"inspect", path, "--stats"}).code != 0);
+        }
+    };
+
+    psrio::test::SigprocBytes sigproc;
+    sigproc.string("HEADER_START");
+    sigproc.key_i32("nchans", 1);
+    sigproc.key_i32("nbits", 2);
+    sigproc.key_f64("tstart", 60000.0);
+    sigproc.string("HEADER_END");
+    sigproc.out.resize(sigproc.out.size() + 5U);
+    std::string bytes(sigproc.out.size(), '\0');
+    std::memcpy(bytes.data(), sigproc.out.data(), bytes.size());
+    check(write("a.tim", bytes), "nsamples", "20");
+    check(write("a.fil", bytes), "nsamples", "20");
+
+    write("b.dat", std::string(16, '\0'));
+    check(write("b.inf", " Number of bins in the time series      =  4\n"
+                         " Width of each time series bin (sec)    =  0\n"),
+          "nsamples", "4");
+
+    std::string guppi;
+    for (const auto* card :
+         {"OBSNCHAN= 1", "NPOL    = 1", "NBITS   = 8", "BLOCSIZE= 8",
+          "OBSFREQ = 1000.0", "CHAN_BW = -1.0", "TBIN    = 0.0", "END"}) {
+        guppi += fmt::format("{:<80}", card);
+    }
+    check(write("c.raw", guppi + std::string(8, '\0')), "tsamp", "0");
+
+    std::string dada = "HEADER DADA\nHDR_SIZE 512\nNBIT 8\nNPOL 1\nTSAMP 0\n";
+    dada.resize(520, '\0');
+    check(write("d.dada", dada), "tsamp", "0");
+
+    // A file with a sample time gives no warning.
+    const auto good = psrio_run({"inspect", kTim.string(), "-k", "tsamp"});
+    CHECK(good.err.empty());
 }

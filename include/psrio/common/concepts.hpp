@@ -29,7 +29,7 @@ namespace psrio::concepts {
  *
  * Modeled by psrio::TimeSeriesReader, allowing downstream algorithms (FFTs,
  * periodic folding, single-pulse boxcars) to operate generically on any
- * dedispersed stream.
+ * dedispersed stream. An open reader has a positive sample time in its header.
  */
 template <typename R>
 concept TimeSeriesReader =

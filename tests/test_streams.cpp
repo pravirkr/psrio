@@ -7,21 +7,26 @@
 #include "psrio/formats/sigproc.hpp"
 #include "psrio/open.hpp"
 
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <fmt/format.h>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -1026,4 +1031,296 @@ TEST_CASE("Streams support check_contiguity=false (--cont) while checking "
     CHECK(lazy_fil_vals[0] == 5.0F);
     CHECK(lazy_fil_vals[4] == 1.0F);
     CHECK(lazy_fil.has_nsamples());
+}
+
+namespace {
+
+/// Seeks, skips and reads a lazy stream over every pair of positions and
+/// compares it with an eager stream of the same files.
+template <typename Open> void check_lazy_navigation(const Open& open) {
+    auto eager       = open(false);
+    const auto total = eager.nsamples();
+    REQUIRE(total == 6U);
+    const auto expected = eager.template read_samples<float>(total);
+    const auto at       = [&](std::uint64_t sample) {
+        const auto first =
+            expected.begin() + static_cast<std::ptrdiff_t>(sample * 2U);
+        return sample < total ? std::vector<float>(first, first + 2)
+                              : std::vector<float>{};
+    };
+    for (std::uint64_t first = 0; first <= total; ++first) {
+        for (std::uint64_t second = 0; second <= total; ++second) {
+            CAPTURE(first, second);
+            auto seeker = open(true);
+            seeker.seek(first);
+            CHECK(seeker.template read_samples<float>(1) == at(first));
+            seeker.seek(second);
+            CHECK(seeker.template read_samples<float>(1) == at(second));
+
+            auto skipper = open(true);
+            skipper.skip(static_cast<std::int64_t>(first));
+            CHECK(skipper.template read_samples<float>(1) == at(first));
+            skipper.skip(static_cast<std::int64_t>(second) -
+                         static_cast<std::int64_t>(skipper.tell()));
+            CHECK(skipper.tell() == second);
+            CHECK(skipper.template read_samples<float>(1) == at(second));
+        }
+    }
+    auto past = open(true);
+    CHECK_THROWS_AS(past.seek(total + 1U), psrio::ValidationError);
+    CHECK_THROWS_AS(past.skip(static_cast<std::int64_t>(total) + 1),
+                    psrio::ValidationError);
+    CHECK_THROWS_AS(past.skip(-1), psrio::ValidationError);
+    CHECK(past.tell() == 0U);
+    CHECK(past.template read_samples<float>(1) == at(0));
+}
+
+} // namespace
+
+TEST_CASE("Lazy streams seek and skip like eager ones", "[stream][lazy]") {
+    SECTION("SIGPROC") {
+        const TempPath a("lazy_nav_a.fil");
+        const TempPath b("lazy_nav_b.fil");
+        const TempPath c("lazy_nav_c.fil");
+        write_fil(a.path(), 50000.0, std::array<std::uint8_t, 4>{1, 2, 3, 4});
+        write_fil(b.path(), 50001.0, std::array<std::uint8_t, 4>{5, 6, 7, 8});
+        write_fil(c.path(), 50002.0,
+                  std::array<std::uint8_t, 4>{9, 10, 11, 12});
+        const std::array<std::filesystem::path, 3> paths{a.path(), b.path(),
+                                                         c.path()};
+        check_lazy_navigation([&](bool lazy) {
+            return FilterbankStream(paths, psrio::BitOrder::kLsbFirst, {},
+                                    false, lazy);
+        });
+    }
+    SECTION("PSRFITS") {
+        const TempPath a("lazy_nav_a.sf");
+        const TempPath b("lazy_nav_b.sf");
+        const TempPath c("lazy_nav_c.sf");
+        write_search(a.path(), 0.0, 0, "Nav",
+                     std::array<std::uint8_t, 4>{1, 2, 3, 4});
+        write_search(b.path(), 10.0, 1, "Nav",
+                     std::array<std::uint8_t, 4>{5, 6, 7, 8});
+        write_search(c.path(), 20.0, 2, "Nav",
+                     std::array<std::uint8_t, 4>{9, 10, 11, 12});
+        const std::array<std::filesystem::path, 3> paths{a.path(), b.path(),
+                                                         c.path()};
+        check_lazy_navigation([&](bool lazy) {
+            return SearchStream(paths, psrio::formats::psrfits::DecodeOptions{},
+                                {}, false, lazy);
+        });
+    }
+}
+
+TEST_CASE("A lazy stream reads bytes across unopened files",
+          "[sigproc][stream][lazy]") {
+    const TempPath a("lazy_bytes_a.fil");
+    const TempPath b("lazy_bytes_b.fil");
+    const TempPath c("lazy_bytes_c.fil");
+    write_fil(a.path(), 50000.0, std::array<std::uint8_t, 4>{1, 2, 3, 4});
+    write_fil(b.path(), 50001.0, std::array<std::uint8_t, 4>{5, 6, 7, 8});
+    write_fil(c.path(), 50002.0, std::array<std::uint8_t, 4>{9, 10, 11, 12});
+    const std::array<std::filesystem::path, 3> paths{a.path(), b.path(),
+                                                     c.path()};
+    std::vector<std::byte> expected(12);
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        expected[i] = static_cast<std::byte>(i + 1U);
+    }
+    std::vector<std::byte> out(12);
+    FilterbankStream stream(paths, psrio::BitOrder::kLsbFirst, {}, false, true);
+    CHECK(stream.read_bytes(12, out) == 12U);
+    CHECK(out == expected);
+    CHECK(stream.tell() == 6U);
+
+    FilterbankStream past(paths, psrio::BitOrder::kLsbFirst, {}, false, true);
+    out.resize(14);
+    CHECK_THROWS_AS(past.read_bytes(14, out), psrio::ValidationError);
+    CHECK(past.tell() == 0U);
+    out.resize(12);
+    CHECK(past.read_bytes(12, out) == 12U);
+    CHECK(out == expected);
+}
+
+#if defined(__linux__)
+TEST_CASE("A lazy seek closes the files it leaves", "[stream][lazy]") {
+    const auto descriptors = [] {
+        const std::filesystem::directory_iterator fds("/proc/self/fd");
+        return std::distance(begin(fds), end(fds));
+    };
+    const auto check = [&](auto stream) {
+        stream.set_prefetch_files(1);
+        const auto before = descriptors();
+        for (const std::uint64_t sample : {4U, 2U, 0U}) {
+            stream.seek(sample);
+            CHECK(stream.template read_samples<float>(1).size() == 2U);
+        }
+        const auto held = descriptors() - before;
+        stream.seek(5);
+        stream.seek(0);
+        CHECK(stream.template read_samples<float>(1).size() == 2U);
+        CHECK(descriptors() - before == held);
+        // One file: its reader and its read-ahead.
+        CHECK(held <= 2);
+    };
+    SECTION("SIGPROC") {
+        const TempPath a("lazy_fds_a.fil");
+        const TempPath b("lazy_fds_b.fil");
+        const TempPath c("lazy_fds_c.fil");
+        const std::array<std::filesystem::path, 3> paths{a.path(), b.path(),
+                                                         c.path()};
+        for (std::size_t i = 0; i < paths.size(); ++i) {
+            write_fil(paths[i], 50000.0 + static_cast<double>(i),
+                      std::array<std::uint8_t, 4>{1, 2, 3, 4});
+        }
+        check(FilterbankStream(paths, psrio::BitOrder::kLsbFirst, {}, false,
+                               true));
+    }
+    SECTION("PSRFITS") {
+        const TempPath a("lazy_fds_a.sf");
+        const TempPath b("lazy_fds_b.sf");
+        const TempPath c("lazy_fds_c.sf");
+        const std::array<std::filesystem::path, 3> paths{a.path(), b.path(),
+                                                         c.path()};
+        for (std::size_t i = 0; i < paths.size(); ++i) {
+            write_search(paths[i], 10.0 * static_cast<double>(i),
+                         static_cast<std::int64_t>(i), "Fds",
+                         std::array<std::uint8_t, 4>{1, 2, 3, 4});
+        }
+        check(SearchStream(paths, psrio::formats::psrfits::DecodeOptions{}, {},
+                           false, true));
+    }
+}
+#endif
+
+TEST_CASE("A failed lazy read leaves the stream where it was",
+          "[sigproc][stream][lazy]") {
+    const TempPath a("lazy_fail_a.fil");
+    const TempPath b("lazy_fail_b.fil");
+    const TempPath c("lazy_fail_c.fil");
+    write_fil(a.path(), 50000.0, std::array<std::uint8_t, 4>{1, 2, 3, 4});
+    write_fil(b.path(), 50001.0, std::array<std::uint8_t, 4>{5, 6, 7, 8});
+    write_fil(c.path(), 50002.0, std::array<std::uint8_t, 4>{9, 10, 11, 12},
+              "other source");
+    const std::array<std::filesystem::path, 3> paths{a.path(), b.path(),
+                                                     c.path()};
+    FilterbankStream stream(paths, psrio::BitOrder::kLsbFirst, {}, false, true);
+    stream.set_prefetch_files(1);
+    CHECK_THROWS_WITH(stream.read_samples<float>(6),
+                      ContainsSubstring("source_name"));
+    CHECK(stream.tell() == 0U);
+    CHECK(stream.read_samples<float>(2) ==
+          std::vector<float>{1.0F, 2.0F, 3.0F, 4.0F});
+}
+
+TEST_CASE("Files are contiguous within the resolution of their start times",
+          "[sigproc][stream]") {
+    using psrio::detail::require_sample_gap;
+    constexpr std::uint64_t kSamples = 1'000'003;
+    for (const double tsamp : {1.0e-6, 2.0e-6, 64.0e-6}) {
+        CAPTURE(tsamp);
+        std::size_t rejected = 0;
+        std::size_t missed   = 0;
+        for (int i = 0; i < 1000; ++i) {
+            // Rounded once, when the day is added, as a recorder does.
+            const double day   = static_cast<double>(i) * 0.000123456789;
+            const double start = 60000.0 + day;
+            const auto after   = [&](std::uint64_t samples) {
+                return 60000.0 +
+                       (day + (static_cast<double>(samples) * tsamp / 86400.0));
+            };
+            const auto fits = [&](double next) {
+                try {
+                    require_sample_gap(start, kSamples, tsamp, next,
+                                       "next.fil");
+                    return true;
+                } catch (const psrio::FormatError&) {
+                    return false;
+                }
+            };
+            rejected += fits(after(kSamples)) ? 0U : 1U;
+            missed += fits(after(kSamples + 3U)) ? 1U : 0U;
+            missed += fits(after(kSamples - 3U)) ? 1U : 0U;
+        }
+        CHECK(rejected == 0U);
+        CHECK(missed == 0U);
+    }
+}
+
+TEST_CASE("Read-ahead starts at the sample asked for", "[sigproc][stream]") {
+    // Bytes this process has read, from any thread.
+    const auto bytes_read = [] {
+        std::ifstream io("/proc/self/io");
+        std::string key;
+        std::uint64_t value = 0;
+        io >> key >> value;
+        return value;
+    };
+    if (bytes_read() == 0U) {
+        SKIP("needs /proc/self/io");
+    }
+    constexpr std::uint64_t kMiB     = 1U << 20U;
+    constexpr std::uint64_t kSamples = 48U * kMiB; // 96 MiB, all zero, sparse
+    const TempPath first("ahead-a.fil");
+    const TempPath second("ahead-b.fil");
+    constexpr std::array<std::uint8_t, 2> kOne       = {0, 0};
+    const std::array<std::filesystem::path, 2> paths = {first.path(),
+                                                        second.path()};
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        write_fil(paths[i], mjd_after(50000.0, i * kSamples, 1.0), kOne);
+        std::filesystem::resize_file(paths[i],
+                                     std::filesystem::file_size(paths[i]) - 2U +
+                                         (2U * kSamples));
+    }
+    std::vector<std::uint8_t> out(2000);
+    // One block of 16 MiB may be buffered and another one in progress.
+    constexpr std::uint64_t kLimit = 40U * kMiB;
+
+    auto before = bytes_read();
+    {
+        psrio::formats::sigproc::FilterbankReader reader(paths[0]);
+        reader.set_read_ahead_blocks(1);
+        reader.prefetch_start(kSamples - 5000U);
+        reader.seek(kSamples - 5000U);
+        CHECK(reader.read_samples(1000, std::span<std::uint8_t>(out)) == 1000U);
+    }
+    CHECK(bytes_read() - before < kLimit);
+
+    // A long jump forward restarts the stream instead of reading up to it.
+    before = bytes_read();
+    {
+        psrio::formats::sigproc::FilterbankReader reader(paths[0]);
+        reader.set_read_ahead_blocks(1);
+        reader.prefetch_start();
+        CHECK(reader.read_samples(1000, std::span<std::uint8_t>(out)) == 1000U);
+        reader.seek(kSamples - 5000U);
+        CHECK(reader.read_samples(1000, std::span<std::uint8_t>(out)) == 1000U);
+    }
+    CHECK(bytes_read() - before < 2U * kLimit);
+
+    for (const bool lazy : {false, true}) {
+        CAPTURE(lazy);
+        before = bytes_read();
+        {
+            FilterbankStream stream(paths, psrio::BitOrder::kLsbFirst, {},
+                                    !lazy, lazy);
+            stream.set_read_ahead_blocks(1);
+            stream.set_prefetch_files(1);
+            stream.seek(kSamples - 5000U);
+            CHECK(stream.read_samples(1000, std::span<std::uint8_t>(out)) ==
+                  1000U);
+        }
+        CHECK(bytes_read() - before < kLimit);
+    }
+
+    // There is nothing to read ahead at the end of a file, here 8 MiB into a
+    // block.
+    std::filesystem::resize_file(
+        paths[0], std::filesystem::file_size(paths[0]) - (8U * kMiB));
+    before = bytes_read();
+    {
+        psrio::formats::sigproc::FilterbankReader reader(paths[0]);
+        reader.prefetch_start(reader.nsamples());
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    CHECK(bytes_read() - before < kMiB);
 }

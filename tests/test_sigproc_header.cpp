@@ -522,3 +522,14 @@ TEST_CASE("header astronomical and physical convenience helpers",
     REQUIRE(delays[2] > delays[1]);
     REQUIRE(delays[3] > delays[2]);
 }
+
+TEST_CASE("Header keeps the number of beams", "[sigproc][header]") {
+    psrio::formats::sigproc::FilterbankHeader raw;
+    raw.nchans = 1;
+    raw.nbits  = 8;
+    CHECK(psrio::Header::from_sigproc(raw).nbeams == 0);
+    raw.nbeams        = 13;
+    const auto header = psrio::Header::from_sigproc(raw);
+    CHECK(header.nbeams == 13);
+    CHECK(header.to_sigproc().nbeams == 13);
+}

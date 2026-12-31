@@ -8,6 +8,7 @@
 #include "psrio/formats/sigproc/writer.hpp"
 #include "psrio/open.hpp"
 
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
@@ -18,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <hdf5.h>
@@ -280,6 +282,18 @@ TEST_CASE("HDF5 filterbank header round-trips", "[hdf5]") {
     CHECK(source.has_nsamples());
     CHECK(source.spectra_rate() == 1000.0);
     CHECK(source.utc_start() == psrio::astro::mjd_to_time(58000.0));
+}
+
+TEST_CASE("HDF5 pointing that is not a number is unknown", "[hdf5]") {
+    const std::vector<std::uint8_t> cube(4, 0);
+    for (const double value : {std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity()}) {
+        const TempFile file(".h5");
+        HeaderSpec spec;
+        spec.src_raj = value;
+        write_filterbank(file.path(), 1, 1, 4, spec, cube);
+        CHECK(FilterbankFile(file.path()).raj() == 0.0);
+    }
 }
 
 TEST_CASE("HDF5 numeric VERSION uses an explicit general format", "[hdf5]") {
@@ -651,4 +665,32 @@ TEST_CASE("Parkes filterbank round-trips through HDF5", "[hdf5][fbh5]") {
     CHECK(copy.telescope() == "Parkes");
     const auto back = copy.read_samples<std::uint8_t>(copy.nsamples());
     CHECK(back == packed);
+}
+
+TEST_CASE("Damaged HDF5 filterbanks throw only psrio errors", "[hdf5]") {
+    const TempFile file(".h5");
+    const std::vector<std::uint8_t> cube(4, 1);
+    write_filterbank(file.path(), 1, 1, 4, HeaderSpec{}, cube);
+    std::vector<char> bytes(std::filesystem::file_size(file.path()));
+    std::ifstream(file.path(), std::ios::binary)
+        .read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+
+    std::size_t rejected = 0;
+    for (std::size_t at = 0; at < bytes.size(); at += 5U) {
+        CAPTURE(at);
+        auto damaged = bytes;
+        damaged[at] =
+            static_cast<char>(static_cast<unsigned char>(damaged[at]) ^ 0xFFU);
+        std::ofstream(file.path(), std::ios::binary)
+            .write(damaged.data(),
+                   static_cast<std::streamsize>(damaged.size()));
+        try {
+            const FilterbankFile reader(file.path());
+        } catch (const psrio::Error&) {
+            ++rejected;
+        } catch (const std::exception& error) {
+            FAIL_CHECK(error.what());
+        }
+    }
+    CHECK(rejected > 0U);
 }

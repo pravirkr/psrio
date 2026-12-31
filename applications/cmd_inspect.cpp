@@ -16,11 +16,14 @@
 #include <psrio/astro.hpp>
 #include <psrio/baseband.hpp>
 #include <psrio/detail/exceptions.hpp>
+#include <psrio/detail/finite.hpp>
+#include <psrio/detail/mmap.hpp>
 #include <psrio/formats/dada.hpp>
 #include <psrio/formats/guppi.hpp>
 #include <psrio/formats/psrfits.hpp>
 #include <psrio/formats/sigproc/header.hpp>
 #include <psrio/header.hpp>
+#include <psrio/open.hpp>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -167,14 +170,16 @@ void sigproc_fields(Fields& fields,
     if (h.rawdatafile) {
         fields.add("rawdatafile", "Raw data file", *h.rawdatafile);
     }
-    if (h.src_raj) {
+    if (psrio::detail::known(h.src_raj)) {
         fields.add("ra", "Source RA (J2000)", h.ra_string());
     }
-    if (h.src_dej) {
+    if (psrio::detail::known(h.src_dej)) {
         fields.add("dec", "Source DEC (J2000)", h.dec_string());
     }
-    fields.add("az_start", "Start azimuth (deg)", h.az_start);
-    fields.add("za_start", "Start zenith angle (deg)", h.za_start);
+    fields.add("az_start", "Start azimuth (deg)",
+               psrio::detail::known(h.az_start));
+    fields.add("za_start", "Start zenith angle (deg)",
+               psrio::detail::known(h.za_start));
     if (h.tstart) {
         fields.add("tstart", "Start time (MJD)", h.tstart);
         fields.add("date", "Start date (UTC)", h.gregorian_date());
@@ -195,7 +200,7 @@ void sigproc_fields(Fields& fields,
     fields.add("nchans", "Number of channels", h.nchans);
     add_frequencies(fields, h);
     fields.add("dm", "Reference DM (pc/cm^3)", h.refdm);
-    fields.add("period", "Folding period (s)", h.period);
+    fields.add("period", "Folding period (s)", psrio::detail::known(h.period));
     fields.add("ibeam", "Beam number", h.ibeam);
     fields.add("nbeams", "Number of beams", h.nbeams);
     fields.add("barycentric", "Barycentric", h.barycentric);
@@ -358,6 +363,74 @@ std::string lower(std::string_view text) {
     return out;
 }
 
+bool has_sample_time(double tsamp) {
+    return psrio::detail::is_finite(tsamp) && tsamp > 0.0;
+}
+
+/// Samples that fit in the data section, 0 when the geometry is not usable.
+std::uint64_t header_nsamples(const sigproc::FilterbankHeader& h) {
+    if (h.nchans < 1 || h.nifs < 1 || h.nbits < 1 || h.nbits > 32) {
+        return 0;
+    }
+    const auto bits = static_cast<double>(h.nchans) *
+                      static_cast<double>(h.nifs) *
+                      static_cast<double>(h.nbits);
+    return static_cast<std::uint64_t>(static_cast<double>(h.data_bytes) * 8.0 /
+                                      bits);
+}
+
+/// Show the header of a file that no reader opens because it has no positive
+/// sample time. False for any other file, which the readers then handle.
+bool header_only_fields(Fields& fields,
+                        const std::filesystem::path& path,
+                        std::string_view ext) {
+    if (ext == ".dada") {
+        const psrio::detail::MappedFile file(path);
+        formats::dada::DadaHeader header;
+        header.parse(file.bytes());
+        const auto parsed = header.to_baseband_header();
+        if (has_sample_time(parsed.tsamp)) {
+            return false;
+        }
+        baseband_fields(fields, parsed, "DADA");
+        return true;
+    }
+    if (ext == ".raw" || ext == ".guppi") {
+        const auto parsed = formats::guppi::GuppiReader::first_header(path)
+                                .to_baseband_header();
+        if (has_sample_time(parsed.tsamp)) {
+            return false;
+        }
+        baseband_fields(fields, parsed, "GUPPI");
+        return true;
+    }
+    if (is_presto_path(path)) {
+        auto inf_path = path;
+        inf_path.replace_extension(".inf");
+        if (!std::filesystem::exists(inf_path)) {
+            return false;
+        }
+        const auto parsed = Header::from_inffile(inf_path);
+        if (has_sample_time(parsed.tsamp)) {
+            return false;
+        }
+        presto_fields(fields, parsed);
+        return true;
+    }
+    if (formats::psrfits::is_search_path(path) ||
+        open_detail::looks_like_hdf5(path)) {
+        return false;
+    }
+    const psrio::detail::MappedFile file(path);
+    const auto parsed =
+        sigproc::FilterbankHeader::parse(file.bytes(), path.string());
+    if (has_sample_time(parsed.tsamp.value_or(0.0))) {
+        return false;
+    }
+    sigproc_fields(fields, parsed, header_nsamples(parsed), "SIGPROC");
+    return true;
+}
+
 Fields collect(const InspectOptions& opts, const Context& ctx) {
     Fields fields;
     if (opts.inputs.empty()) {
@@ -383,6 +456,11 @@ Fields collect(const InspectOptions& opts, const Context& ctx) {
         return fields;
     }
     const auto ext = lower(path.extension().string());
+    if (!opts.stats && header_only_fields(fields, path, ext)) {
+        ctx.warn("{} has no positive sample time, so it cannot be read",
+                 path.string());
+        return fields;
+    }
 
     if (ext == ".dada" || ext == ".raw" || ext == ".guppi") {
         if (opts.stats) {

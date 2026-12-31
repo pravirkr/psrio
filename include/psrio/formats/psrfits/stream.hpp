@@ -357,6 +357,12 @@ public:
     void seek(std::uint64_t sample);
     void rewind() { seek(0); }
     void skip(std::int64_t delta) {
+        if (m_lazy) {
+            // seek() opens the files up to the target and moves the file index.
+            seek(::psrio::detail::apply_skip(
+                m_sample, delta, std::numeric_limits<std::uint64_t>::max()));
+            return;
+        }
         m_sample = ::psrio::detail::apply_skip(m_sample, delta, m_nsamples);
     }
 
@@ -804,14 +810,6 @@ inline SearchStream::SearchStream(
 
 inline void SearchStream::seek(std::uint64_t sample) {
     if (m_lazy) {
-        if (sample == 0U) {
-            m_sample               = 0U;
-            m_current_idx          = 0U;
-            m_last_index           = 0U;
-            m_bytes_before_current = 0U;
-            publish_progress(0U);
-            return;
-        }
         while (!m_all_opened && sample >= m_nsamples) {
             const auto next = m_opened_files;
             ensure_lazy_file(next);
@@ -820,13 +818,23 @@ inline void SearchStream::seek(std::uint64_t sample) {
         if (sample > m_nsamples) {
             throw ValidationError("psrio: seek is past the readable samples");
         }
+        const auto index = index_at(sample);
+        if (index != m_current_idx) {
+            // Close the files left behind and stop their read-ahead.
+            for (std::size_t i = 0; i < m_opened_files; ++i) {
+                if (i != index) {
+                    m_files[i].reader.reset();
+                }
+            }
+        }
         m_sample               = sample;
-        m_current_idx          = index_at(sample);
-        m_last_index           = m_current_idx;
+        m_current_idx          = index;
+        m_last_index           = index;
         m_bytes_before_current = 0U;
-        for (std::size_t i = 0; i < m_current_idx; ++i) {
+        for (std::size_t i = 0; i < index; ++i) {
             m_bytes_before_current += m_files[i].bytes;
         }
+        publish_progress(index);
         return;
     }
     if (sample > m_nsamples) {

@@ -1,12 +1,14 @@
 #include "psrio/common/types.hpp"
 #include "psrio/detail/endian.hpp"
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/wfile.hpp"
 #include "psrio/formats/sigproc.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -18,6 +20,7 @@
 #include <span>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -414,4 +417,69 @@ TEST_CASE("FilterbankWriter rejects bad writes", "[sigproc][writer]") {
                         psrio::IoError);
     }
     CHECK(writer.nsamples_written() == 0U);
+}
+
+TEST_CASE("Async mode set on a closed WriteFile is harmless", "[writer]") {
+    psrio::detail::WriteFile file;
+    file.set_async(true);
+    CHECK_THROWS_AS(file.write(std::vector<std::byte>(1)), psrio::IoError);
+    file.close();
+    file.set_async(true);
+    // The destructor ends the program if the thread still runs.
+}
+
+TEST_CASE("WriteFile keeps failing after a background write fails",
+          "[writer]") {
+    const std::filesystem::path full("/dev/full");
+    if (!std::filesystem::exists(full)) {
+        SKIP("needs /dev/full");
+    }
+    const std::vector<std::byte> chunk(4096);
+    const auto fail = [&](psrio::detail::WriteFile& file) {
+        CHECK_THROWS_AS(
+            [&] {
+                file.write(chunk);
+                file.flush();
+            }(),
+            psrio::IoError);
+    };
+    SECTION("while writing") {
+        psrio::detail::WriteFile file(full, 4096);
+        file.set_async(true, 2);
+        fail(file);
+        // More writes than the queue holds: none may block or succeed.
+        for (int index = 0; index < 8; ++index) {
+            CHECK_THROWS_AS(file.write(chunk), psrio::IoError);
+        }
+        CHECK_THROWS_AS(file.flush(), psrio::IoError);
+        CHECK_THROWS_AS(file.close(), psrio::IoError);
+        CHECK_FALSE(file.is_open());
+    }
+    SECTION("closed with bytes still pending") {
+        for (int round = 0; round < 5; ++round) {
+            psrio::detail::WriteFile file(full, 4096);
+            file.set_async(true, 2);
+            file.write(chunk);
+            try {
+                file.write(std::span(chunk).first(16));
+            } catch (const psrio::IoError&) {
+                CHECK(file.is_open());
+            }
+            // Let the background write fail first.
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            CHECK_THROWS_AS(file.close(), psrio::IoError);
+        }
+    }
+    SECTION("after leaving async mode or moving") {
+        psrio::detail::WriteFile file(full, 4096);
+        file.set_async(true, 2);
+        fail(file);
+        CHECK_THROWS_AS(file.set_async(false), psrio::IoError);
+        psrio::detail::WriteFile moved(std::move(file));
+        CHECK_THROWS_AS(moved.write(std::span(chunk).first(16)),
+                        psrio::IoError);
+        moved.set_async(true, 2);
+        CHECK_THROWS_AS(moved.write(chunk), psrio::IoError);
+        CHECK_THROWS_AS(moved.close(), psrio::IoError);
+    }
 }

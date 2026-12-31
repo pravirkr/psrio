@@ -108,10 +108,7 @@ struct BasebandHeader {
 
     /// Complex or real values in one time sample (`nants * nchan * npol`).
     [[nodiscard]] std::uint64_t values_per_sample() const {
-        if (nants == 0U || nchan == 0U || npol == 0U) {
-            throw ValidationError("psrio: baseband geometry is empty");
-        }
-        return nants * nchan * npol;
+        return detail::geometry_values(nants, nchan, npol);
     }
 
     [[nodiscard]] SampleType sample_type() const {
@@ -160,6 +157,7 @@ namespace concepts {
  * channels `[begin, end)` in recorded order and resets the cursor.
  * `gap_spans(start, count)` lists the samples in `[start, start + count)` that
  * the reader zero-fills because the recorder lost them, sorted and disjoint.
+ * An open reader has a finite `tsamp() > 0`; opening a file without one throws.
  */
 template <typename R>
 concept BasebandReader = requires(R& reader,
@@ -669,6 +667,10 @@ private:
     }
 
     void init() {
+        if (!detail::is_finite(m_header.tsamp) || m_header.tsamp <= 0.0) {
+            throw ValidationError(
+                "psrio: memory baseband tsamp must be positive");
+        }
         m_header.order        = BasebandOrder::kTimeMajor;
         m_header.has_nsamples = true;
         m_stride              = m_header.bytes_per_sample();

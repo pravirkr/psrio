@@ -5,14 +5,17 @@
 #include "psrio/detail/exceptions.hpp"
 #include "psrio/digifil.hpp"
 #include "psrio/formats/psrfits.hpp"
+#include "psrio/formats/psrfits/table.hpp"
 #include "psrio/packed.hpp"
 
 #include <catch2/catch_approx.hpp>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -22,6 +25,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using Catch::Matchers::ContainsSubstring;
@@ -79,6 +83,12 @@ struct Geometry {
     double zero{0.0};
     int signint{0};
     std::string tdim;
+    bool freq32{false};
+    /// 16-bit samples stored little-endian in a byte column.
+    bool data_bytes{false};
+    /// TFORM of DAT_WTS when it is not NCHAN floats.
+    std::string wts_form;
+    std::size_t heap_bytes{0};
 };
 
 void subint_header(FitsFileBytes& file,
@@ -91,7 +101,7 @@ void subint_header(FitsFileBytes& file,
     file.key("NAXIS", "2");
     file.key("NAXIS1", std::to_string(row_bytes));
     file.key("NAXIS2", std::to_string(geo.nsub));
-    file.key("PCOUNT", "0");
+    file.key("PCOUNT", std::to_string(geo.heap_bytes));
     file.key("GCOUNT", "1");
     file.key("TFIELDS", "7");
     file.key("EXTNAME", "'SUBINT'");
@@ -100,19 +110,20 @@ void subint_header(FitsFileBytes& file,
     file.key("TTYPE2", "'OFFS_SUB'");
     file.key("TFORM2", "'1D'");
     file.key("TTYPE3", "'DAT_FREQ'");
-    file.key("TFORM3", std::to_string(geo.nchan) + "D");
+    file.key("TFORM3", std::to_string(geo.nchan) + (geo.freq32 ? "E" : "D"));
     file.key("TTYPE4", "'DAT_WTS'");
-    file.key("TFORM4", std::to_string(geo.nchan) + "E");
+    file.key("TFORM4", geo.wts_form.empty() ? std::to_string(geo.nchan) + "E"
+                                            : geo.wts_form);
     file.key("TTYPE5", "'DAT_OFFS'");
     file.key("TFORM5", std::to_string(geo.npol * geo.nchan) + "E");
     file.key("TTYPE6", "'DAT_SCL'");
     file.key("TFORM6", std::to_string(geo.npol * geo.nchan) + "E");
     const auto elements =
         static_cast<std::uint64_t>(geo.nchan) * geo.npol * geo.nsblk;
+    const bool words = geo.nbits == 16 && !geo.data_bytes;
     const auto data_count =
-        geo.nbits == 16 ? elements
-                        : (elements * static_cast<unsigned>(geo.nbits)) / 8U;
-    const char* data_code = geo.nbits == 16 ? "I" : "B";
+        words ? elements : (elements * static_cast<unsigned>(geo.nbits)) / 8U;
+    const char* data_code = words ? "I" : "B";
     file.key("TTYPE7", "'DATA'");
     file.key("TFORM7", std::to_string(data_count) + data_code);
     if (!extra_tdim.empty()) {
@@ -140,7 +151,11 @@ void push_row_prefix(std::vector<std::byte>& row,
     append_be(row, tsubint);
     append_be(row, offs_sub);
     for (const double freq : freqs) {
-        append_be(row, freq);
+        if (geo.freq32) {
+            append_be(row, static_cast<float>(freq));
+        } else {
+            append_be(row, freq);
+        }
     }
     for (const float weight : weights) {
         append_be(row, weight);
@@ -1743,4 +1758,221 @@ TEST_CASE("SearchFile handles placeholder headers, negative ZERO_OFF, and "
                       DecodeOptions{.scloffs = true, .weights = false});
     CHECK(scaled.read_samples<float>(2) ==
           std::vector<float>{10.0F, 20.0F, 30.0F, 40.0F});
+}
+
+TEST_CASE("SearchFile rejects transposed 16-bit samples in a byte column",
+          "[psrfits]") {
+    Geometry geo;
+    geo.nchan      = 4;
+    geo.npol       = 2;
+    geo.nbits      = 16;
+    geo.nsblk      = 6;
+    geo.pol        = "AABB";
+    geo.data_bytes = true;
+    const std::vector<double> freqs{100.0, 100.5, 101.0, 101.5};
+    std::vector<std::byte> table;
+    push_row_prefix(table, geo, freqs, std::vector<float>(4, 1.0F),
+                    std::vector<float>(8, 0.0F), std::vector<float>(8, 1.0F),
+                    6.0e-3, 3.0e-3);
+    table.insert(table.end(), std::size_t{4} * 2U * 6U * 2U, std::byte{1});
+
+    const auto open_with = [&](std::string_view tdim) {
+        FitsFileBytes file;
+        primary_cards(file);
+        subint_header(file, geo, table.size(), tdim);
+        file.raw(table);
+        file.pad_data();
+        const TempPath path("psrio-psrfits-i16le-transpose.sf");
+        file.write(path.path());
+        const SearchFile reader(path.path());
+        return reader.nsamples();
+    };
+    CHECK(open_with("'(8,2,6)'") == 6U);
+    CHECK_THROWS_AS(open_with("'(6,2,8)'"), psrio::FormatError);
+    CHECK_THROWS_AS(open_with("'(8,6,2)'"), psrio::FormatError);
+}
+
+TEST_CASE("SearchFile fits the channel width of a float32 DAT_FREQ",
+          "[psrfits]") {
+    const auto open_grid = [](const std::vector<double>& freqs, bool freq32) {
+        Geometry geo;
+        geo.nchan  = static_cast<int>(freqs.size());
+        geo.npol   = 1;
+        geo.nsblk  = 1;
+        geo.pol    = "INTEN";
+        geo.freq32 = freq32;
+        std::vector<std::byte> table;
+        const std::vector<float> ones(freqs.size(), 1.0F);
+        push_row_prefix(table, geo, freqs, ones,
+                        std::vector<float>(freqs.size(), 0.0F), ones, 1.0e-3,
+                        5.0e-4);
+        table.insert(table.end(), freqs.size(), std::byte{1});
+        FitsFileBytes file;
+        primary_cards(file);
+        subint_header(file, geo, table.size());
+        file.raw(table);
+        file.pad_data();
+        const TempPath path("psrio-psrfits-freq32.sf");
+        file.write(path.path());
+        return SearchFile(path.path());
+    };
+    const auto grid = [](double first, double step) {
+        std::vector<double> freqs(1024);
+        for (std::size_t chan = 0; chan < freqs.size(); ++chan) {
+            freqs[chan] = first + (step * static_cast<double>(chan));
+        }
+        return freqs;
+    };
+    for (const auto& [first, step] : {
+             std::pair{1400.0, -0.1},
+             std::pair{800.0, -0.05},
+             std::pair{4032.1, 0.0123},
+         }) {
+        CAPTURE(first, step);
+        const auto freqs  = grid(first, step);
+        const auto reader = open_grid(freqs, true);
+        REQUIRE(reader.foff() != 0.0);
+        const double last = reader.fch1() + (reader.foff() * 1023.0);
+        CHECK(std::abs(last - freqs.back()) < 5.0e-4);
+        CHECK(reader.sigproc_header().frequency_table.empty());
+
+        // A 64-bit table still gives the first difference, bit for bit.
+        const auto wide = open_grid(freqs, false);
+        CHECK(wide.fch1() == freqs[0]);
+        CHECK(wide.foff() == freqs[1] - freqs[0]);
+    }
+
+    // A real gap is still irregular.
+    auto gapped = grid(1400.0, -0.1);
+    for (std::size_t chan = 512; chan < gapped.size(); ++chan) {
+        gapped[chan] -= 0.05;
+    }
+    CHECK(open_grid(gapped, true).foff() == 0.0);
+}
+
+TEST_CASE("SearchFile rereads a row after a failed read", "[psrfits]") {
+    Geometry geo;
+    geo.npol  = 1;
+    geo.pol   = "INTEN";
+    geo.nsblk = 64;
+    geo.nsub  = 2;
+    const std::vector<double> freqs{100.0, 100.5};
+    const std::vector<float> ones(2, 1.0F);
+    const std::vector<float> zeros(2, 0.0F);
+    const TempPath path("psrio-psrfits-failed-read.sf");
+
+    SECTION("damaged file") {
+        std::vector<std::byte> table;
+        for (int row = 0; row < 2; ++row) {
+            const std::vector<float> scales(2, static_cast<float>(row + 1));
+            push_row_prefix(table, geo, freqs, ones, zeros, scales, 0.064,
+                            0.032 + (0.064 * row));
+            table.insert(table.end(), 128, static_cast<std::byte>(row + 1));
+        }
+        const auto row_bytes = table.size() / 2U;
+        FitsFileBytes file;
+        primary_cards(file);
+        subint_header(file, geo, row_bytes);
+        const auto data_start = file.bytes().size();
+        file.raw(table);
+        file.pad_data();
+        file.write(path.path());
+
+        SearchFile reader(path.path());
+        reader.set_prefetch(false);
+        const std::vector<float> first(2, 1.0F);
+        const std::vector<float> second(2, 4.0F);
+
+        SECTION("in the samples") {
+            CHECK(reader.read_samples<float>(1) == first);
+            std::filesystem::resize_file(path.path(),
+                                         data_start + (2U * row_bytes) - 10U);
+            reader.seek(64);
+            CHECK_THROWS_AS(reader.read_samples<float>(1), psrio::IoError);
+            reader.seek(0);
+            CHECK(reader.read_samples<float>(1) == first);
+        }
+        SECTION("in the row metadata") {
+            // Opening leaves the metadata of the last row loaded.
+            std::filesystem::resize_file(path.path(),
+                                         data_start + row_bytes - 130U);
+            CHECK_THROWS_AS(reader.read_samples<float>(1), psrio::IoError);
+            file.write(path.path());
+            reader.seek(64);
+            CHECK(reader.read_samples<float>(1) == second);
+        }
+    }
+
+    SECTION("bad weights in the heap") {
+        geo.wts_form   = "'1PE'";
+        geo.heap_bytes = 8;
+        std::vector<std::byte> table;
+        for (int row = 0; row < 2; ++row) {
+            append_be(table, 0.064);
+            append_be(table, 0.032 + (0.064 * row));
+            append_be(table, freqs[0]);
+            append_be(table, freqs[1]);
+            append_be(table, std::int32_t{2});
+            // The second row points past the heap.
+            append_be(table, std::int32_t{row * 4096});
+            append_be(table, 0.0F);
+            append_be(table, 0.0F);
+            append_be(table, static_cast<float>(row + 1));
+            append_be(table, static_cast<float>(row + 1));
+            table.insert(table.end(), 128, std::byte{1});
+        }
+        FitsFileBytes file;
+        primary_cards(file);
+        subint_header(file, geo, table.size() / 2U);
+        append_be(table, 1.0F);
+        append_be(table, 1.0F);
+        file.raw(table);
+        file.pad_data();
+        file.write(path.path());
+
+        SearchFile reader(path.path());
+        CHECK(reader.read_samples<float>(1) == ones);
+        reader.seek(64);
+        CHECK_THROWS_AS(reader.read_samples<float>(1), psrio::FormatError);
+        reader.seek(0);
+        CHECK(reader.read_samples<float>(1) == ones);
+    }
+}
+
+TEST_CASE("FITS integers and sizes at the edge of their range are rejected",
+          "[psrfits]") {
+    using psrio::formats::psrfits::detail::Cards;
+    using psrio::formats::psrfits::detail::Column;
+    using psrio::formats::psrfits::detail::data_bytes;
+    using psrio::formats::psrfits::detail::make_layout;
+
+    Cards cards;
+    cards.add("BIG", "9223372036854775808");
+    cards.add("LOW", "-9223372036854775808");
+    CHECK_THROWS_AS(cards.integer("BIG"), psrio::FormatError);
+    CHECK(cards.integer("LOW") == std::numeric_limits<std::int64_t>::min());
+
+    const auto size_with = [](std::string_view bitpix, std::string_view heap) {
+        Cards header;
+        header.add("NAXIS", "1");
+        header.add("NAXIS1", "16");
+        header.add("BITPIX", std::string(bitpix));
+        header.add("PCOUNT", std::string(heap));
+        return data_bytes(header);
+    };
+    CHECK(size_with("8", "4") == 20U);
+    CHECK(size_with("-32", "0") == 64U);
+    CHECK_THROWS_AS(size_with("-9223372036854775808", "0"), psrio::FormatError);
+    CHECK_THROWS_AS(size_with("24", "0"), psrio::FormatError);
+    CHECK_THROWS_AS(size_with("8", "-8"), psrio::FormatError);
+
+    // 2^30 channels of 4 bits overflow an int, to a layout of 0 bytes.
+    constexpr int kChannels = 1'073'741'824;
+    Column data;
+    data.element_bytes = 1;
+    for (const int nbits : {4, 8, 16}) {
+        CAPTURE(nbits);
+        CHECK_THROWS_WITH(make_layout(Cards{}, data, 1, kChannels, 1, nbits, 2),
+                          ContainsSubstring("NCHAN"));
+    }
 }

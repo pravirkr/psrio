@@ -4,6 +4,7 @@
 #include "psrio/common/types.hpp"
 #include "psrio/detail/contiguity.hpp"
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/finite.hpp"
 #include "psrio/detail/skip.hpp"
 #include "psrio/formats/sigproc/header.hpp"
 #include "psrio/formats/sigproc/reader.hpp"
@@ -42,6 +43,7 @@ void match_value(const std::optional<T>& left,
 inline void match_header(const FilterbankHeader& first,
                          const FilterbankHeader& next,
                          std::string_view path) {
+    using ::psrio::detail::known;
     if (next.nchans != first.nchans || next.nifs != first.nifs ||
         next.nbits != first.nbits) {
         throw FormatError(fmt::format(
@@ -58,16 +60,16 @@ inline void match_header(const FilterbankHeader& first,
     match_value(next.telescope_id, first.telescope_id, "telescope_id", path);
     match_value(next.machine_id, first.machine_id, "machine_id", path);
     match_value(next.source_name, first.source_name, "source_name", path);
-    match_value(next.src_raj, first.src_raj, "src_raj", path);
-    match_value(next.src_dej, first.src_dej, "src_dej", path);
-    match_value(next.az_start, first.az_start, "az_start", path);
-    match_value(next.za_start, first.za_start, "za_start", path);
+    match_value(known(next.src_raj), known(first.src_raj), "src_raj", path);
+    match_value(known(next.src_dej), known(first.src_dej), "src_dej", path);
+    match_value(known(next.az_start), known(first.az_start), "az_start", path);
+    match_value(known(next.za_start), known(first.za_start), "za_start", path);
     match_value(next.barycentric, first.barycentric, "barycentric", path);
     match_value(next.pulsarcentric, first.pulsarcentric, "pulsarcentric", path);
     match_value(next.ibeam, first.ibeam, "ibeam", path);
     match_value(next.nbeams, first.nbeams, "nbeams", path);
     match_value(next.refdm, first.refdm, "refdm", path);
-    match_value(next.period, first.period, "period", path);
+    match_value(known(next.period), known(first.period), "period", path);
     match_value(next.nbins, first.nbins, "nbins", path);
     match_value(next.npuls, first.npuls, "npuls", path);
     match_value(next.signed_data, first.signed_data, "signed", path);
@@ -194,10 +196,10 @@ public:
         return m_header.telescope_name();
     }
     [[nodiscard]] double raj() const noexcept {
-        return m_header.src_raj.value_or(0.0);
+        return ::psrio::detail::known(m_header.src_raj).value_or(0.0);
     }
     [[nodiscard]] double dej() const noexcept {
-        return m_header.src_dej.value_or(0.0);
+        return ::psrio::detail::known(m_header.src_dej).value_or(0.0);
     }
     [[nodiscard]] double fch1() const noexcept {
         return m_header.fch1.value_or(0.0);
@@ -230,6 +232,12 @@ public:
 
     void seek(std::uint64_t sample);
     void skip(std::int64_t delta) {
+        if (m_lazy) {
+            // seek() opens the files up to the target and moves the file index.
+            seek(::psrio::detail::apply_skip(
+                m_sample, delta, std::numeric_limits<std::uint64_t>::max()));
+            return;
+        }
         m_sample = ::psrio::detail::apply_skip(m_sample, delta, m_nsamples);
     }
 
@@ -301,7 +309,8 @@ private:
     };
 
     void ensure_lazy_file(std::size_t idx);
-    void prefetch_window(std::size_t from_idx);
+    void index_next_file();
+    void prefetch_window(std::size_t from_idx, std::uint64_t first_local = 0);
     void publish_progress(std::size_t idx) const noexcept;
     [[nodiscard]] std::size_t index_at(std::uint64_t sample) const;
 
@@ -379,13 +388,22 @@ inline void FilterbankStream::ensure_lazy_file(std::size_t idx) {
     entry.reader.emplace(std::move(reader));
 }
 
-inline void FilterbankStream::prefetch_window(std::size_t from_idx) {
+/// Learn the sample range of the next unopened file of a lazy stream.
+inline void FilterbankStream::index_next_file() {
+    const auto next = m_opened_files;
+    ensure_lazy_file(next);
+    m_files[next].reader.reset();
+}
+
+inline void FilterbankStream::prefetch_window(std::size_t from_idx,
+                                              std::uint64_t first_local) {
     const auto end = std::min(from_idx + m_prefetch_files, m_files.size());
     for (std::size_t k = from_idx; k < end; ++k) {
         if (m_lazy) {
             ensure_lazy_file(k);
         }
-        m_files[k].open_reader().prefetch_start();
+        m_files[k].open_reader().prefetch_start(k == from_idx ? first_local
+                                                              : 0U);
     }
 }
 
@@ -501,27 +519,29 @@ inline FilterbankStream::FilterbankStream(
 
 inline void FilterbankStream::seek(std::uint64_t sample) {
     if (m_lazy) {
-        if (sample == 0U) {
-            m_sample               = 0U;
-            m_current_idx          = 0U;
-            m_bytes_before_current = 0U;
-            publish_progress(0U);
-            return;
-        }
-        while (!m_all_opened && sample > m_nsamples) {
-            const auto next = m_opened_files;
-            ensure_lazy_file(next);
-            m_files[next].reader.reset();
+        while (!m_all_opened && sample >= m_nsamples) {
+            index_next_file();
         }
         if (sample > m_nsamples) {
             throw ValidationError("psrio: seek is past the readable samples");
         }
+        const auto index = index_at(sample);
+        if (index != m_current_idx) {
+            // Close the files left behind and stop their read-ahead.
+            for (std::size_t i = 0; i < m_opened_files; ++i) {
+                if (i != index) {
+                    m_files[i].reader.reset();
+                }
+            }
+        }
         m_sample               = sample;
-        m_current_idx          = index_at(sample);
+        m_current_idx          = index;
+        m_last_index           = index;
         m_bytes_before_current = 0U;
-        for (std::size_t i = 0; i < m_current_idx; ++i) {
+        for (std::size_t i = 0; i < index; ++i) {
             m_bytes_before_current += m_files[i].bytes;
         }
+        publish_progress(index);
         return;
     }
     if (sample > m_nsamples) {
@@ -531,23 +551,26 @@ inline void FilterbankStream::seek(std::uint64_t sample) {
 }
 
 inline std::size_t FilterbankStream::index_at(std::uint64_t sample) const {
-    if (m_last_index < m_files.size()) {
+    // A lazy stream only knows the sample range of the files opened so far.
+    const auto limit = m_lazy ? m_opened_files : m_files.size();
+    if (m_last_index < limit) {
         const auto& cached = m_files[m_last_index];
         if (sample >= cached.first && sample < cached.first + cached.count) {
             return m_last_index;
         }
-        if (m_last_index + 1U < m_files.size()) {
+        if (m_last_index + 1U < limit) {
             const auto& next = m_files[m_last_index + 1U];
             if (sample >= next.first && sample < next.first + next.count) {
                 return m_last_index + 1U;
             }
         }
     }
-    const auto it = std::ranges::upper_bound(
-        m_files, sample, std::less<>{},
+    const auto end = m_files.begin() + static_cast<std::ptrdiff_t>(limit);
+    const auto it  = std::ranges::upper_bound(
+        m_files.begin(), end, sample, std::less<>{},
         [](const File& entry) { return entry.first + entry.count; });
-    if (it == m_files.end()) {
-        return m_files.size() - 1U;
+    if (it == end) {
+        return limit - 1U;
     }
     return static_cast<std::size_t>(it - m_files.begin());
 }
@@ -569,53 +592,62 @@ inline std::uint64_t FilterbankStream::read_across(std::uint64_t count,
             dest.size(), need));
     }
     if (m_lazy) {
-        std::uint64_t done = 0;
-        while (done < count) {
-            while (m_current_idx < m_files.size()) {
-                ensure_lazy_file(m_current_idx);
-                const auto& cur = m_files[m_current_idx];
-                if (m_sample + done < cur.first + cur.count) {
+        const auto saved_idx   = m_current_idx;
+        const auto saved_bytes = m_bytes_before_current;
+        std::uint64_t done     = 0;
+        try {
+            while (done < count) {
+                while (m_current_idx < m_files.size()) {
+                    ensure_lazy_file(m_current_idx);
+                    const auto& cur = m_files[m_current_idx];
+                    if (m_sample + done < cur.first + cur.count) {
+                        break;
+                    }
+                    m_files[m_current_idx].reader.reset();
+                    m_bytes_before_current += cur.bytes;
+                    ++m_current_idx;
+                }
+                if (m_current_idx >= m_files.size()) {
                     break;
                 }
-                m_files[m_current_idx].reader.reset();
-                m_bytes_before_current += cur.bytes;
-                ++m_current_idx;
-            }
-            if (m_current_idx >= m_files.size()) {
-                break;
-            }
-            const auto idx = m_current_idx;
-            prefetch_window(idx);
-            auto& file = m_files[idx];
-            auto& cur  = file.open_reader();
-            publish_progress(idx);
-            const auto local = (m_sample + done) - file.first;
-            const auto room  = file.count - local;
-            const auto take  = std::min(room, count - done);
-            cur.seek(local);
-            const auto piece =
-                dest.subspan(static_cast<std::size_t>(done * per_sample),
-                             static_cast<std::size_t>(take * per_sample));
-            const auto got = read(cur, take, piece);
-            if (got == 0U) {
-                break;
-            }
-            if (local + got == file.count) {
-                file.reader.reset();
-                m_bytes_before_current += file.bytes;
-                m_current_idx = idx + 1U;
-                if (m_current_idx < m_files.size()) {
-                    prefetch_window(m_current_idx);
-                    publish_progress(m_current_idx);
-                } else if (m_progress) {
-                    m_progress->file_index        = idx;
-                    m_progress->file_first_sample = file.first;
-                    m_progress->file_samples      = file.count;
-                    m_progress->bytes_before_file = m_bytes_before_current;
-                    m_progress->file_bytes        = 0U;
+                const auto idx   = m_current_idx;
+                const auto local = (m_sample + done) - m_files[idx].first;
+                prefetch_window(idx, local);
+                auto& file = m_files[idx];
+                auto& cur  = file.open_reader();
+                publish_progress(idx);
+                const auto room = file.count - local;
+                const auto take = std::min(room, count - done);
+                cur.seek(local);
+                const auto piece =
+                    dest.subspan(static_cast<std::size_t>(done * per_sample),
+                                 static_cast<std::size_t>(take * per_sample));
+                const auto got = read(cur, take, piece);
+                if (got == 0U) {
+                    break;
                 }
+                if (local + got == file.count) {
+                    file.reader.reset();
+                    m_bytes_before_current += file.bytes;
+                    m_current_idx = idx + 1U;
+                    if (m_current_idx < m_files.size()) {
+                        prefetch_window(m_current_idx);
+                        publish_progress(m_current_idx);
+                    } else if (m_progress) {
+                        m_progress->file_index        = idx;
+                        m_progress->file_first_sample = file.first;
+                        m_progress->file_samples      = file.count;
+                        m_progress->bytes_before_file = m_bytes_before_current;
+                        m_progress->file_bytes        = 0U;
+                    }
+                }
+                done += got;
             }
-            done += got;
+        } catch (...) {
+            m_current_idx          = saved_idx;
+            m_bytes_before_current = saved_bytes;
+            publish_progress(m_current_idx);
+            throw;
         }
         m_sample += done;
         return done;
@@ -627,14 +659,14 @@ inline std::uint64_t FilterbankStream::read_across(std::uint64_t count,
     const auto to_read = std::min(count, m_nsamples - m_sample);
     std::uint64_t done = 0;
     while (done < to_read) {
-        const auto idx = index_at(m_sample + done);
-        m_last_index   = idx;
-        prefetch_window(idx);
-        auto& file       = m_files[idx];
-        auto& cur        = file.open_reader();
-        const auto local = (m_sample + done) - file.first;
-        const auto room  = file.count - local;
-        const auto take  = std::min(room, to_read - done);
+        const auto idx   = index_at(m_sample + done);
+        m_last_index     = idx;
+        const auto local = (m_sample + done) - m_files[idx].first;
+        prefetch_window(idx, local);
+        auto& file      = m_files[idx];
+        auto& cur       = file.open_reader();
+        const auto room = file.count - local;
+        const auto take = std::min(room, to_read - done);
         cur.seek(local);
         const auto piece =
             dest.subspan(static_cast<std::size_t>(done * per_sample),
@@ -709,6 +741,9 @@ inline std::uint64_t FilterbankStream::read_bytes(std::uint64_t nbytes,
             dest.size(), nbytes));
     }
     const auto samples = nbytes / stride;
+    while (m_lazy && !m_all_opened && samples > m_nsamples - m_sample) {
+        index_next_file();
+    }
     if (m_sample > m_nsamples || samples > m_nsamples - m_sample) {
         throw ValidationError(
             "psrio: byte request extends past the readable samples");

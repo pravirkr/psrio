@@ -6,6 +6,7 @@
 #include "psrio/formats/dada.hpp"
 #include "psrio/formats/guppi.hpp"
 
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
@@ -86,11 +87,17 @@ void append_record(std::vector<std::byte>& out, std::string_view text) {
     append_text(out, record);
 }
 
+/// Adds a sample time unless a card mentions TBIN.
 std::vector<std::byte> guppi_block(std::span<const std::string_view> cards,
                                    std::span<const std::byte> payload) {
     std::vector<std::byte> out;
+    bool has_tbin = false;
     for (const auto card : cards) {
         append_record(out, card);
+        has_tbin = has_tbin || card.find("TBIN") != std::string_view::npos;
+    }
+    if (!has_tbin) {
+        append_record(out, "TBIN    = 1.0e-6");
     }
     append_record(out, "END");
     out.insert(out.end(), payload.begin(), payload.end());
@@ -1695,6 +1702,21 @@ std::size_t open_descriptors() {
 
 } // namespace
 
+TEST_CASE("GuppiReader rejects a start sample that overflows",
+          "[baseband][guppi]") {
+    // Two samples per packet.
+    const std::array<std::int64_t, 1> usual = {1000};
+    const TempFile file(band_with_packets("OBSFREQ = 1000.0", usual, 1));
+    CHECK(GuppiReader(file.path()).packet_start_sample() == 2000);
+    constexpr std::int64_t kLarge = 4'611'686'018'427'387'904; // 2^62
+    for (const std::int64_t packet : {kLarge, -kLarge}) {
+        const std::array<std::int64_t, 1> packets = {packet};
+        const TempFile bad(band_with_packets("OBSFREQ = 1000.0", packets, 1));
+        const GuppiReader reader(bad.path());
+        CHECK_THROWS_AS(reader.packet_start_sample(), psrio::FormatError);
+    }
+}
+
 TEST_CASE("GuppiReader streams many files with few open descriptors",
           "[baseband][guppi][files]") {
     // 64 files of two blocks each: PKTIDX runs 0, 2, ..., 254.
@@ -2099,4 +2121,137 @@ TEST_CASE("FrequencyStitch stays usable when a band refuses a selection",
     REQUIRE(groups.size() == 2U);
     CHECK(groups[0] == std::vector<std::byte>(high.begin() + 12, high.end()));
     CHECK(groups[1].size() == 24U);
+}
+
+TEST_CASE("DadaReader rejects a FILE_SIZE smaller than its header",
+          "[baseband][dada]") {
+    // The payload was cut short after FILE_SIZE bytes had been promised.
+    const std::array<std::string_view, 6> lines = {
+        "NBIT 8", "NDIM 2", "NPOL 2", "NCHAN 1", "TSAMP 1.0", "FILE_SIZE 1000",
+    };
+    const TempFile whole(make_dada(lines, std::vector<std::byte>(1000), 4096));
+    CHECK(DadaReader(whole.path()).nsamples() == 250U);
+    const TempFile cut(make_dada(lines, std::vector<std::byte>(900), 4096));
+    CHECK_THROWS_AS(DadaReader(cut.path()), psrio::FormatError);
+}
+
+TEST_CASE("DadaHeader reads whole numbers only", "[baseband][dada]") {
+    const auto open_with = [](std::string_view nbit, std::string_view tsamp) {
+        const std::array<std::string_view, 5> lines = {
+            nbit, "NDIM 1", "NPOL +1", "NCHAN 1", tsamp,
+        };
+        const TempFile file(make_dada(lines, std::vector<std::byte>(16)));
+        return DadaReader(file.path()).header();
+    };
+    CHECK(open_with("NBIT 8", "TSAMP 64").nbit == 8);
+    CHECK(open_with("NBIT 8.0 # bits", "TSAMP 6.4e1 us").nbit == 8);
+    CHECK(open_with("NBIT 8\r", "TSAMP 64\r").nbit == 8);
+    CHECK(open_with("NBIT 8 bits", "TSAMP 64").tsamp == 64.0 * 1.0e-6);
+    for (const std::string_view nbit :
+         {"NBIT 8.9junk", "NBIT +-8", "NBIT 8.5", "NBIT 8x", "NBIT",
+          "NBIT 1e300", "NBIT 4294967304", "NBIT 99999999999999999999"}) {
+        CAPTURE(nbit);
+        CHECK_THROWS_AS(open_with(nbit, "TSAMP 64"), psrio::FormatError);
+    }
+    CHECK_THROWS_AS(open_with("NBIT 8", "TSAMP 64us"), psrio::FormatError);
+}
+
+TEST_CASE("Baseband geometry that overflows is rejected", "[baseband]") {
+    psrio::BasebandHeader header = complex_header(1, 8);
+    CHECK(header.bytes_per_sample() == 2U);
+    header.nchan = std::uint64_t{1} << 61U;
+    CHECK_THROWS_AS(header.bytes_per_sample(), psrio::ValidationError);
+    CHECK(header.values_per_sample() == header.nchan);
+    header.npol = 8;
+    CHECK_THROWS_AS(header.values_per_sample(), psrio::ValidationError);
+
+    // 2^61 one-byte channels wrap to a stride of 0, 2^61 + 8 to 8 bytes.
+    for (const std::string_view nchan :
+         {"NCHAN 2305843009213693952", "NCHAN 2305843009213693960"}) {
+        const std::array<std::string_view, 6> lines = {
+            "NBIT 8", "NDIM 1", "NPOL 1", nchan, "TSAMP 1", "FILE_SIZE 300",
+        };
+        const TempFile file(make_dada(lines, std::vector<std::byte>(512)));
+        CHECK_THROWS_AS(DadaReader(file.path()), psrio::ValidationError);
+    }
+}
+
+TEST_CASE("GUPPI geometry and counters are bounded", "[baseband][guppi]") {
+    const std::vector<std::byte> payload(1024);
+    const auto write = [&](std::string_view nchan, std::string_view bloc,
+                           std::string_view pktidx) {
+        const std::array<std::string_view, 9> cards = {
+            nchan,
+            "NPOL    = 4",
+            "NBITS   = 8",
+            bloc,
+            "OBSFREQ = 1400.0",
+            "CHAN_BW = -1.0",
+            "TBIN    = 1.0E-6",
+            pktidx,
+            "PKTFMT  = 'SIMPLE'",
+        };
+        return guppi_block(cards, payload);
+    };
+    constexpr std::string_view kBloc = "BLOCSIZE= 1024";
+    constexpr std::string_view kZero = "PKTIDX  = 0";
+    const TempFile good(write("OBSNCHAN= 16", kBloc, kZero));
+    CHECK(GuppiReader(good.path()).nsamples() == 16U);
+
+    // 2^59 + 16 channels wrap to the geometry of 16.
+    const TempFile wraps(write("OBSNCHAN= 576460752303423504", kBloc, kZero));
+    CHECK_THROWS_AS(GuppiReader(wraps.path()), psrio::ValidationError);
+
+    const TempFile bloc(write("OBSNCHAN= 16", "BLOCSIZE= 1.0E300", kZero));
+    CHECK_THROWS_AS(GuppiReader(bloc.path()), psrio::FormatError);
+
+    auto twice = write("OBSNCHAN= 16", kBloc, "PKTIDX  = 9223372036854775807");
+    const auto block = twice;
+    twice.insert(twice.end(), block.begin(), block.end());
+    const TempFile counter(twice);
+    CHECK_THROWS_AS(GuppiReader(counter.path()), psrio::FormatError);
+
+    // Looking for channels in range must not visit 2^50 of them.
+    psrio::BasebandOpenOptions options;
+    options.freq_range_mhz = std::pair{1300.0, 1500.0};
+    const TempFile many(write("OBSNCHAN= 1125899906842624", kBloc, kZero));
+    const TempFile both(write("OBSNCHAN= 1125899906842624",
+                              "BLOCSIZE= 4503599627370496", kZero));
+    for (const auto* file : {&many, &both}) {
+        const std::array<std::filesystem::path, 1> paths = {file->path()};
+        CHECK_THROWS_AS(GuppiSet::open(paths, options), psrio::Error);
+    }
+}
+
+TEST_CASE("A baseband reader needs a positive sample time",
+          "[baseband][guppi][dada]") {
+    const auto guppi = [](std::string_view tbin) {
+        const std::array<std::string_view, 7> cards = {
+            "OBSNCHAN= 1",      "NPOL    = 1",    "NBITS   = 8", "BLOCSIZE= 8",
+            "OBSFREQ = 1000.0", "CHAN_BW = -1.0", tbin,
+        };
+        return guppi_block(cards, counting_bytes(8, 1));
+    };
+    const TempFile good(guppi("TBIN    = 1.0e-6"));
+    CHECK(GuppiReader(good.path()).tsamp() == 1.0e-6);
+    for (const std::string_view tbin :
+         {"BACKEND = 'NOTBIN'", "TBIN    = 0.0", "TBIN    = -1.0e-6"}) {
+        CAPTURE(tbin);
+        const TempFile file(guppi(tbin));
+        CHECK_THROWS_AS(GuppiReader(file.path()), psrio::FormatError);
+        CHECK(
+            GuppiReader::first_header(file.path()).to_baseband_header().tsamp <=
+            0.0);
+    }
+    for (const std::string_view tsamp : {"TSAMP 0", "TSAMP -64"}) {
+        CAPTURE(tsamp);
+        const std::array<std::string_view, 4> lines = {"NBIT 8", "NDIM 1",
+                                                       "NPOL 1", tsamp};
+        const TempFile file(make_dada(lines, counting_bytes(8, 1)));
+        CHECK_THROWS_AS(DadaReader(file.path()), psrio::FormatError);
+    }
+    auto header  = complex_header(1, 8);
+    header.tsamp = 0.0;
+    CHECK_THROWS_AS(MemoryBaseband(header, counting_bytes(8, 1)),
+                    psrio::ValidationError);
 }

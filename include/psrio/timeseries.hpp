@@ -7,6 +7,7 @@
 #include "psrio/detail/finite.hpp"
 #include "psrio/detail/mmap.hpp"
 #include "psrio/detail/packed_bits.hpp"
+#include "psrio/detail/sample_time.hpp"
 #include "psrio/detail/skip.hpp"
 #include "psrio/detail/write.hpp"
 #include "psrio/formats/presto/inf.hpp" // IWYU pragma: keep
@@ -360,6 +361,9 @@ private:
                 try {
                     open_sigproc(path);
                 } catch (...) {
+                    if (!std::filesystem::exists(inf_cand)) {
+                        throw;
+                    }
                     open_presto(path, inf_cand);
                 }
             }
@@ -382,6 +386,7 @@ private:
         m_header          = Header::from_inffile(inf_path);
         m_header.filename = dat_path.string();
         m_is_presto       = true;
+        detail::require_sample_time(m_header.tsamp, inf_path.string());
 
         try {
             m_file = detail::MappedFile(dat_path);
@@ -423,6 +428,8 @@ private:
             throw ValidationError(
                 "psrio: SIGPROC time series requires nchans == 1");
         }
+        // Rejects a missing or unsupported nbits.
+        (void)sample_type_from_nbits(m_raw_sigproc.nbits);
 
         const auto mapped = m_file.bytes();
         if (m_raw_sigproc.header_bytes > mapped.size()) {
@@ -433,6 +440,7 @@ private:
             static_cast<std::size_t>(m_raw_sigproc.header_bytes));
         m_header    = Header::from_sigproc(m_raw_sigproc, path_str);
         m_is_presto = false;
+        detail::require_sample_time(m_header.tsamp, path_str);
 
         if (m_raw_sigproc.nbits <= 4) {
             m_header.nsamples = (m_payload.size() * 8U) /

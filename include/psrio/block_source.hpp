@@ -23,7 +23,8 @@ namespace psrio::concepts {
  * @brief Packed intensity stream read one block of time samples at a time.
  *
  * Modeled by filterbank, in-memory, FBH5, and PSRDADA readers. GUPPI RAW is
- * baseband and does not model this concept.
+ * baseband and does not model this concept. An open reader has a finite
+ * `tsamp() > 0`; opening a file without one throws.
  */
 template <typename R>
 concept BlockReader = requires(R& reader,
@@ -418,10 +419,13 @@ sigproc_header_of(const BlockSource& source) {
     header.fch1      = source.fch1();
     header.foff      = source.foff();
     header.data_type = 1;
-    header.src_raj   = source.raj();
-    header.src_dej   = source.dej();
-    header.ibeam     = source.beam();
-    header.refdm     = source.refdm();
+    if (source.sample_type() == SampleType::kInt8) {
+        header.signed_data = std::int8_t{1};
+    }
+    header.src_raj = source.raj();
+    header.src_dej = source.dej();
+    header.ibeam   = source.beam();
+    header.refdm   = source.refdm();
     if (const auto name = source.source_name(); !name.empty()) {
         header.source_name = std::string(name);
     }

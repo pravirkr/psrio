@@ -1,6 +1,7 @@
 #include "psrio/block_source.hpp"
 #include "psrio/detail/exceptions.hpp"
 #include "psrio/digifil.hpp"
+#include "psrio/formats/memory.hpp"
 #include "psrio/formats/sigproc.hpp"
 
 #include <catch2/catch_approx.hpp>
@@ -503,4 +504,44 @@ TEST_CASE("digifil Pipeline pscrunch and run progress callback",
                      });
     CHECK(callbacks > 1U);
     CHECK(prev_in == summary.nsamples_in);
+}
+
+namespace {
+
+/// A stream whose length is not known, like a live ring.
+class LiveBlock : public psrio::MemoryBlock {
+public:
+    using psrio::MemoryBlock::MemoryBlock;
+    static std::uint64_t nsamples() noexcept { return 0; }
+    static bool has_nsamples() noexcept { return false; }
+};
+
+} // namespace
+
+TEST_CASE("read_bytes works on a stream of unknown length", "[digifil]") {
+    psrio::MemoryInfo info;
+    info.nchans = 4;
+    info.tsamp  = 1.0e-3;
+    info.fch1   = 1400.0;
+    info.foff   = -1.0;
+    std::vector<std::byte> samples(256);
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        samples[i] = static_cast<std::byte>((i * 37U) % 251U);
+    }
+    digifil::Config config;
+    config.nbits = -32;
+    digifil::Source blocks(psrio::BlockSource(LiveBlock(info, samples)),
+                           config);
+    digifil::Source bytes(psrio::BlockSource(LiveBlock(info, samples)), config);
+    REQUIRE_FALSE(bytes.has_nsamples());
+    const auto stride   = bytes.bytes_per_sample();
+    const auto expected = blocks.read_block(100);
+    REQUIRE(expected.size() == 64U * stride);
+    std::vector<std::byte> got(100U * stride);
+    CHECK(bytes.read_bytes(40U * stride, std::span(got).first(40U * stride)) ==
+          40U * stride);
+    CHECK(bytes.read_bytes(60U * stride, std::span(got).subspan(
+                                             40U * stride)) == 24U * stride);
+    got.resize(64U * stride);
+    CHECK((got == expected));
 }

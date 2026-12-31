@@ -6,6 +6,7 @@
 #include "psrio/detail/exceptions.hpp"
 #include "psrio/detail/mmap.hpp"
 #include "psrio/detail/rfile.hpp"
+#include "psrio/detail/sample_time.hpp"
 #include "psrio/detail/skip.hpp"
 #include "psrio/formats/guppi/header.hpp"
 
@@ -20,9 +21,11 @@
 #include <exception>
 #include <filesystem>
 #include <fmt/format.h>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -430,6 +433,7 @@ public:
     /// Index of the first sample on the recorder's packet-counter grid
     /// (`PKTIDX` times samples per packet). Empty without `PKTIDX` and
     /// `PKTSIZE`, which also leave `tstart` unadjusted for the counter.
+    /// @throws FormatError if the index does not fit in 63 bits.
     [[nodiscard]] std::optional<std::int64_t> packet_start_sample() const {
         if (m_blocks.empty() || !m_blocks.front().has_pktidx ||
             !m_proto.has_key("PKTSIZE")) {
@@ -441,7 +445,15 @@ public:
         if (step == 0U || block.valid % step != 0U) {
             return std::nullopt;
         }
-        return block.pktidx * static_cast<std::int64_t>(block.valid / step);
+        const auto per_packet = static_cast<std::int64_t>(block.valid / step);
+        // Half the range, so that two bands can be compared.
+        constexpr auto kMax = std::numeric_limits<std::int64_t>::max() / 2;
+        if (per_packet > 0 && (block.pktidx > kMax / per_packet ||
+                               block.pktidx < -(kMax / per_packet))) {
+            throw FormatError(fmt::format(
+                "psrio: GUPPI PKTIDX {} is out of range", block.pktidx));
+        }
+        return block.pktidx * per_packet;
     }
 
     /// Valid (overlap-free) samples in one recorded block.
@@ -814,6 +826,7 @@ private:
                 "psrio: GUPPI payload extends past the end of the file");
         }
         adopt(first, file_index, consumed, bloc);
+        detail::require_sample_time(m_header.tsamp, m_header.filename);
         if (index_uniform(file_index, first, consumed, bloc)) {
             return;
         }
@@ -1060,6 +1073,12 @@ private:
         block.has_pktidx = header.has_key("PKTIDX");
         if (block.has_pktidx) {
             block.pktidx = header.int_or("PKTIDX", std::int64_t{0});
+            // Leaves room to add the packets of a whole file.
+            constexpr std::int64_t kMaxPktidx = 4'611'686'018'427'387'904;
+            if (block.pktidx > kMaxPktidx || block.pktidx < -kMaxPktidx) {
+                throw FormatError(fmt::format(
+                    "psrio: GUPPI PKTIDX {} is out of range", block.pktidx));
+            }
         }
         if (!m_blocks.empty()) {
             if (!block.has_pktidx || !m_blocks.back().has_pktidx) {
@@ -1300,6 +1319,17 @@ inline GuppiSet GuppiSet::open(std::span<const std::filesystem::path> files,
         std::pair<std::uint64_t, std::uint64_t> selected{0, 0};
         if (options.freq_range_mhz) {
             const auto [low, high] = *options.freq_range_mhz;
+            // Channels are visited one by one, so first check that a block
+            // with OBSNCHAN of them can be in the file.
+            std::error_code error;
+            const auto bytes =
+                std::filesystem::file_size(group.paths.front(), error);
+            if (group.header.ntime() <= 0 || error ||
+                std::cmp_greater(
+                    group.header.int_or("BLOCSIZE", std::int64_t{0}), bytes)) {
+                throw FormatError(
+                    "psrio: GUPPI payload extends past the end of the file");
+            }
             selected =
                 channels_in_range(group.header.to_baseband_header(), low, high);
             if (selected.first == selected.second) {
