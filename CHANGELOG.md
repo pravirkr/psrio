@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.8.0] - 2026-12-30
+## [0.8.0] - 2027-01-01
 
 - **PSRDADA**:
   - `RingStream` stays attached to a ring over many observations and leases its pages without copying, with timeouts and a stop flag. Works with writers that lock the ring once or per observation, and with several readers. Example in `docs/psrdada.md`.
