@@ -45,6 +45,9 @@ namespace psrio::formats::psrfits::detail {
 
 inline constexpr double kFreqAtolMhz = 1.0e-4;
 
+/// Row tag of a staging buffer that holds no complete row.
+inline constexpr auto kNoRow = std::numeric_limits<std::uint64_t>::max();
+
 struct DataLayout {
     std::array<int, 3> shape{};
     int time_axis{0};
@@ -106,6 +109,11 @@ struct PolPlan {
     if (nbits != 1 && nbits != 2 && nbits != 4 && nbits != 8 && nbits != 16) {
         throw FormatError(fmt::format(
             "psrio: PSRFITS NBITS {} is not 1, 2, 4, 8, or 16", nbits));
+    }
+    // Row sizes below are computed as int, with at most 16 bits a channel.
+    if (nchan > std::numeric_limits<int>::max() / 16) {
+        throw FormatError(
+            fmt::format("psrio: PSRFITS NCHAN {} is too large", nchan));
     }
     const int samples_per_byte = nbits < 8 ? 8 / nbits : 1;
     if (nbits < 8 && (nchan * nbits) % 8 != 0) {
@@ -261,6 +269,13 @@ struct PolPlan {
                   layout.pol_axis == 1 && layout.chan_axis == 2 &&
                   layout.shape[0] == time_len && layout.shape[1] == npol &&
                   layout.shape[2] == want_chan;
+    if (layout.little_endian_i16 && !layout.fast) {
+        // The channel axis counts bytes here, so the per-element decoder for
+        // transposed data would mix the two halves of different samples.
+        throw FormatError(
+            "psrio: 16-bit DATA in a byte column must be stored as time, "
+            "polarisation, channel");
+    }
     // Time-major packed (1-, 2-, or 4-bit) bytes are always stored as
     // [time][pol][chan_bytes], as dspsr reads them. TDIM (NCHAN, NPOL,
     // NSBLK/spb) only scales the time axis so that the product matches TFORM
@@ -913,7 +928,7 @@ private:
     std::uint64_t m_nsamples{0};
     std::uint64_t m_sample{0};
     std::uint64_t m_bytes_per_sample{0};
-    std::uint64_t m_cal_row{std::numeric_limits<std::uint64_t>::max()};
+    std::uint64_t m_cal_row{detail::kNoRow};
     int m_input_nbits{0};
     int m_beam{0};
     bool m_sum{false};
@@ -957,13 +972,13 @@ private:
     std::vector<float> m_floats;
     std::vector<std::byte> m_cell;
     std::vector<std::byte> m_meta;
-    std::uint64_t m_meta_row{std::numeric_limits<std::uint64_t>::max()};
+    std::uint64_t m_meta_row{detail::kNoRow};
     std::uint64_t m_meta_first{0};
     std::uint64_t m_meta_bytes{0};
     std::vector<std::byte> m_stage;
     detail::CellRange m_data_range{};
-    std::uint64_t m_data_row{std::numeric_limits<std::uint64_t>::max()};
-    std::uint64_t m_stage_row{std::numeric_limits<std::uint64_t>::max()};
+    std::uint64_t m_data_row{detail::kNoRow};
+    std::uint64_t m_stage_row{detail::kNoRow};
     std::uint64_t m_stage_first{0};
     std::uint64_t m_stage_last{0};
     detail::CellRange m_stage_range{};
@@ -1189,12 +1204,25 @@ inline void SearchFile::load_frequencies() {
         }
     }
     detail::load_reals(meta_cell(0U, freq_col), freq_col, m_freqs);
-    m_fch1            = m_freqs.front();
-    m_uniform         = true;
-    const double step = m_freqs[1] - m_freqs[0];
+    m_fch1    = m_freqs.front();
+    m_uniform = true;
+    // Each float32 value is up to half a unit in the last place off the true
+    // grid, so take the step from both ends of the table and allow that much
+    // more scatter. A 64-bit table gives the step directly.
+    double step      = m_freqs[1] - m_freqs[0];
+    double tolerance = detail::kFreqAtolMhz;
+    if (freq_col.code == 'E') {
+        step               = (m_freqs.back() - m_freqs.front()) /
+                             static_cast<double>(m_freqs.size() - 1U);
+        const auto largest = static_cast<float>(
+            std::max(std::abs(m_freqs.front()), std::abs(m_freqs.back())));
+        tolerance += static_cast<double>(
+            std::nextafter(largest, std::numeric_limits<float>::max()) -
+            largest);
+    }
     for (std::size_t chan = 1; chan < m_freqs.size(); ++chan) {
         const double delta = m_freqs[chan] - m_freqs[chan - 1];
-        if (std::abs(delta - step) > detail::kFreqAtolMhz) {
+        if (std::abs(delta - step) > tolerance) {
             m_uniform = false;
             break;
         }
@@ -1237,6 +1265,7 @@ SearchFile::meta_cell(std::uint64_t row, const detail::Column& column) {
             m_table.data_offset +
             detail::checked_mul(row, m_table.row_bytes, "SUBINT row") +
             m_meta_first;
+        m_meta_row = detail::kNoRow;
         m_meta.resize(static_cast<std::size_t>(m_meta_bytes));
         if (meta_streams(row, start)) {
             m_ahead->read(start, m_meta);
@@ -1257,8 +1286,7 @@ SearchFile::meta_cell(std::uint64_t row, const detail::Column& column) {
 // after DATA are skipped, so no DATA the reader still needs is dropped.
 inline bool SearchFile::meta_streams(std::uint64_t row,
                                      std::uint64_t start) const noexcept {
-    return m_ahead != nullptr &&
-           m_stage_row != std::numeric_limits<std::uint64_t>::max() &&
+    return m_ahead != nullptr && m_stage_row != detail::kNoRow &&
            row == m_stage_row + 1U && m_stage_last == m_nsblk &&
            m_meta_first + m_meta_bytes <= m_data.offset &&
            m_ahead->covers(start, m_meta_bytes);
@@ -1424,6 +1452,7 @@ inline void SearchFile::load_calibration(std::uint64_t row) {
         m_cal_row = row;
         return;
     }
+    m_cal_row        = detail::kNoRow;
     const auto count = static_cast<std::size_t>(m_npol * m_nchan);
     const auto nchan = static_cast<std::size_t>(m_nchan);
     m_scales.resize(count);
@@ -1656,6 +1685,8 @@ inline SearchFile::Staged SearchFile::stage(std::uint64_t isub,
         range.nbytes      = (last - first) * stride;
     }
     // Other layouts interleave time with the other axes: read the row.
+    // A failed read leaves m_stage partly overwritten, so forget its row first.
+    m_stage_row = detail::kNoRow;
     m_stage.resize(static_cast<std::size_t>(range.nbytes));
     fetch(range, forward, m_stage);
     m_stage_row   = isub;
@@ -1676,8 +1707,7 @@ inline bool SearchFile::continues_stream(std::uint64_t isub,
     return (m_stage_row == isub && isamp == m_stage_last) ||
            (m_stage_last == m_nsblk && m_stage_row + 1U == isub &&
             isamp == 0U) ||
-           (m_stage_row == std::numeric_limits<std::uint64_t>::max() &&
-            isub == 0U && isamp == 0U);
+           (m_stage_row == detail::kNoRow && isub == 0U && isamp == 0U);
 }
 
 inline void SearchFile::fetch(const detail::CellRange& range,
@@ -1889,8 +1919,8 @@ inline void SearchFile::release_buffers() {
     m_floats      = {};
     m_cell        = {};
     m_meta        = {};
-    m_meta_row    = std::numeric_limits<std::uint64_t>::max();
-    m_stage_row   = std::numeric_limits<std::uint64_t>::max();
+    m_meta_row    = detail::kNoRow;
+    m_stage_row   = detail::kNoRow;
     m_stage_first = 0;
     m_stage_last  = 0;
     m_stage_range = {};
@@ -1904,8 +1934,8 @@ inline void SearchFile::close_handle() {
     m_scales     = {};
     m_offsets    = {};
     m_weights    = {};
-    m_cal_row    = std::numeric_limits<std::uint64_t>::max();
-    m_data_row   = std::numeric_limits<std::uint64_t>::max();
+    m_cal_row    = detail::kNoRow;
+    m_data_row   = detail::kNoRow;
     m_file.close_fd();
 }
 

@@ -1090,7 +1090,7 @@ public:
             throw ValidationError("psrio: byte request must be a positive "
                                   "multiple of the sample stride");
         }
-        if (nbytes / stride > m_nsamples - m_sample) {
+        if (m_has_nsamples && nbytes / stride > m_nsamples - m_sample) {
             throw ValidationError(
                 "psrio: byte request extends past the readable samples");
         }

@@ -127,16 +127,6 @@ inline void unpack_sub_byte_float(std::span<const std::byte> packed,
 
 } // namespace unpack_detail
 
-/// Unpack one 8-bit sample per byte into @p output.
-/// @throws std::invalid_argument if the spans differ in size.
-inline void unpack_8bit_to_float(std::span<const std::uint8_t> input,
-                                 std::span<float> output) {
-    unpack_detail::require_count(output.size(), input.size());
-    for (std::size_t index = 0; index < input.size(); ++index) {
-        output[index] = static_cast<float>(input[index]);
-    }
-}
-
 /// Unpack 1-, 2-, or 4-bit samples according to @p order.
 ///
 /// Under kLsbFirst (DSPSR convention): within each byte, bit 0 is the first
@@ -168,17 +158,6 @@ inline void unpack_sub_byte(std::span<const std::byte> packed,
     } else {
         unpack_detail::unpack_sub_byte_float(packed, output, nbits, order);
     }
-}
-
-/// Unpack 1-, 2-, or 4-bit samples, least-significant field first (DSPSR
-/// convention).
-/// @throws std::invalid_argument if @p nbits is not 1, 2, or 4, or if
-///         @p output is not exactly the unpacked length of @p packed.
-template <typename T>
-    requires std::same_as<T, float> || std::same_as<T, std::uint8_t>
-inline void
-unpack_lsb(std::span<const std::byte> packed, std::span<T> output, int nbits) {
-    unpack_sub_byte(packed, output, nbits, BitOrder::kLsbFirst);
 }
 
 /// Pack unpacked 1-, 2-, or 4-bit samples into packed bytes according to @p

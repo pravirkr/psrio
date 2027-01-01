@@ -157,10 +157,12 @@ if(PSRIO_WITH_HDF5)
   target_compile_definitions(
     psrio_fbh5_tests PRIVATE "PSRIO_TEST_DATA_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/data\""
   )
+  # The time limit is for damaged files, some of which make libhdf5 loop forever.
   catch_discover_tests(
     psrio_fbh5_tests
     PROPERTIES
     ENVIRONMENT "HDF5_DISABLE_VERSION_CHECK=2"
+    TIMEOUT 60
   )
 endif()
 

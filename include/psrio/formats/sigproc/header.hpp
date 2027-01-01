@@ -1134,52 +1134,59 @@ inline std::string_view FilterbankHeader::data_type_name() const noexcept {
 }
 
 inline std::string FilterbankHeader::ra_string() const {
-    if (!src_raj.has_value()) {
+    const auto packed = ::psrio::detail::known(src_raj);
+    if (!packed) {
         return {};
     }
-    return astro::ra_to_string(*src_raj);
+    return astro::ra_to_string(*packed);
 }
 
 inline std::string FilterbankHeader::dec_string() const {
-    if (!src_dej.has_value()) {
+    const auto packed = ::psrio::detail::known(src_dej);
+    if (!packed) {
         return {};
     }
-    return astro::dec_to_string(*src_dej);
+    return astro::dec_to_string(*packed);
 }
 
 inline std::optional<double> FilterbankHeader::ra_hours() const noexcept {
-    if (!src_raj.has_value()) {
+    const auto packed = ::psrio::detail::known(src_raj);
+    if (!packed) {
         return std::nullopt;
     }
-    return astro::ra_to_hours(*src_raj);
+    return astro::ra_to_hours(*packed);
 }
 
 inline std::optional<double> FilterbankHeader::ra_degrees() const noexcept {
-    if (!src_raj.has_value()) {
+    const auto packed = ::psrio::detail::known(src_raj);
+    if (!packed) {
         return std::nullopt;
     }
-    return astro::ra_to_degrees(*src_raj);
+    return astro::ra_to_degrees(*packed);
 }
 
 inline std::optional<double> FilterbankHeader::ra_radians() const noexcept {
-    if (!src_raj.has_value()) {
+    const auto packed = ::psrio::detail::known(src_raj);
+    if (!packed) {
         return std::nullopt;
     }
-    return astro::ra_to_radians(*src_raj);
+    return astro::ra_to_radians(*packed);
 }
 
 inline std::optional<double> FilterbankHeader::dec_degrees() const noexcept {
-    if (!src_dej.has_value()) {
+    const auto packed = ::psrio::detail::known(src_dej);
+    if (!packed) {
         return std::nullopt;
     }
-    return astro::dec_to_degrees(*src_dej);
+    return astro::dec_to_degrees(*packed);
 }
 
 inline std::optional<double> FilterbankHeader::dec_radians() const noexcept {
-    if (!src_dej.has_value()) {
+    const auto packed = ::psrio::detail::known(src_dej);
+    if (!packed) {
         return std::nullopt;
     }
-    return astro::dec_to_radians(*src_dej);
+    return astro::dec_to_radians(*packed);
 }
 
 inline double FilterbankHeader::observation_duration() const {

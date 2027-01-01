@@ -19,6 +19,7 @@
 #include <ctime>
 #include <exception>
 #include <fmt/format.h>
+#include <limits>
 #include <map>
 #include <span>
 #include <string>
@@ -106,8 +107,10 @@ public:
         }
         if (std::holds_alternative<double>(it->second)) {
             const auto value = std::get<double>(it->second);
-            if (!::psrio::detail::is_finite(value) ||
-                std::trunc(value) != value) {
+            // 2^63 is the first double past the largest integer.
+            constexpr double kLimit = 9223372036854775808.0;
+            if (!::psrio::detail::is_finite(value) || value < -kLimit ||
+                value >= kLimit || std::trunc(value) != value) {
                 throw FormatError(fmt::format(
                     "psrio: GUPPI key {} is not an integer", upper(key)));
             }
@@ -206,7 +209,7 @@ public:
     [[nodiscard]] std::int64_t antnchan() const {
         const auto nants    = int_or("NANTS", std::int64_t{1});
         const auto obsnchan = required_int("OBSNCHAN");
-        if (nants == 0 || obsnchan % nants != 0) {
+        if (nants <= 0 || obsnchan % nants != 0) {
             throw ValidationError("psrio: NANTS must divide OBSNCHAN");
         }
         return obsnchan / nants;
@@ -223,6 +226,10 @@ public:
         }
         if (blocsize < 0 || obsnchan <= 0 || npol <= 0) {
             throw ValidationError("psrio: GUPPI block geometry is invalid");
+        }
+        constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
+        if (obsnchan > kMax / (2 * npol * nbits) || blocsize > kMax / 8) {
+            throw ValidationError("psrio: GUPPI block geometry is too large");
         }
         const auto denom = 2 * obsnchan * npol * nbits;
         if (denom == 0 || (8 * blocsize) % denom != 0) {

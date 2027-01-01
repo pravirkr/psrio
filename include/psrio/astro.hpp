@@ -1,5 +1,8 @@
 #pragma once
 
+#include "psrio/detail/finite.hpp"
+
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
@@ -62,6 +65,45 @@ inline constexpr std::string_view kWhitespace = " \t\n\v\f\r";
         }
     }
     return true;
+}
+
+/// A packed coordinate split as `[hh or dd][mm][ss.ss]`, without its sign.
+struct PackedFields {
+    int major{0};
+    int minutes{0};
+    double seconds{0.0};
+};
+
+/// Fields of |@p packed|. A value no coordinate can have (NaN, infinite, or
+/// too large for an int) gives zeros.
+[[nodiscard]] inline PackedFields split_packed(double packed) noexcept {
+    constexpr double kLimit = 1.0e9;
+    const double angle      = std::abs(packed);
+    if (!::psrio::detail::is_finite(packed) || angle >= kLimit) {
+        return {};
+    }
+    const int whole   = static_cast<int>(angle);
+    const int major   = whole / 10000;
+    const int minutes = (whole / 100) % 100;
+    return {
+        .major   = major,
+        .minutes = minutes,
+        .seconds = angle - (static_cast<double>(minutes) * 100.0) -
+                   (static_cast<double>(major) * 10000.0),
+    };
+}
+
+/// Calendar arithmetic is done on days within this many of MJD 0, about
+/// 270,000 years. Dates further out are clamped to it.
+inline constexpr int kMaxCalendarDays = 100'000'000;
+
+/// @p mjd clamped to the calendar range; 0 if it is infinite or NaN.
+[[nodiscard]] inline double calendar_mjd(double mjd) noexcept {
+    if (!::psrio::detail::is_finite(mjd)) {
+        return 0.0;
+    }
+    constexpr double kLimit = kMaxCalendarDays;
+    return std::clamp(mjd, -kLimit, kLimit);
 }
 
 } // namespace detail
@@ -154,7 +196,12 @@ dms_to_rad(int deg, int minutes, double sec) noexcept {
 }
 
 /// Convert decimal degrees to SIGPROC packed coordinate format (ddmmss.ss).
+/// Returns 0 for an angle that is infinite, NaN, or too large to convert.
 [[nodiscard]] inline double deg_to_dms(double angle) noexcept {
+    constexpr double kLimit = 1.0e5;
+    if (!::psrio::detail::is_finite(angle) || std::abs(angle) >= kLimit) {
+        return 0.0;
+    }
     const int sign   = (std::signbit(angle) || angle < 0.0) ? -1 : 1;
     angle            = std::abs(angle);
     const auto deg   = static_cast<int>(angle);
@@ -197,35 +244,24 @@ dms_to_rad(int deg, int minutes, double sec) noexcept {
     return sex.negative ? -magnitude : magnitude;
 }
 
-/// Format packed SIGPROC RA (hhmmss.ss) into "HH:MM:SS.ssss".
+/// Format packed SIGPROC RA (hhmmss.ss) into "HH:MM:SS.ssss". A value that
+/// cannot be a coordinate, such as NaN, is taken as 0 here and below.
 [[nodiscard]] inline std::string ra_to_string(double src_raj) {
-    const double angle = std::abs(src_raj);
-    const int hh       = static_cast<int>(angle) / 10000;
-    const int mm       = (static_cast<int>(angle) / 100) % 100;
-    const double ss    = angle - (static_cast<double>(mm) * 100.0) -
-                         (static_cast<double>(hh) * 10000.0);
+    const auto [hh, mm, ss] = detail::split_packed(src_raj);
     return fmt::format("{:02d}:{:02d}:{:07.4f}", hh, mm, ss);
 }
 
 /// Format packed SIGPROC Declination (ddmmss.ss) into "[+|-]DD:MM:SS.ssss".
 [[nodiscard]] inline std::string dec_to_string(double src_dej) {
-    const bool negative = std::signbit(src_dej) || src_dej < 0.0;
-    const double angle  = std::abs(src_dej);
-    const int dd        = static_cast<int>(angle) / 10000;
-    const int mm        = (static_cast<int>(angle) / 100) % 100;
-    const double ss     = angle - (static_cast<double>(mm) * 100.0) -
-                          (static_cast<double>(dd) * 10000.0);
+    const bool negative     = std::signbit(src_dej) || src_dej < 0.0;
+    const auto [dd, mm, ss] = detail::split_packed(src_dej);
     return fmt::format("{}{:02d}:{:02d}:{:07.4f}", negative ? "-" : "+", dd, mm,
                        ss);
 }
 
 /// Convert packed SIGPROC RA (hhmmss.ss) to decimal hours in [0, 24).
 [[nodiscard]] inline double ra_to_hours(double src_raj) noexcept {
-    const double angle = std::abs(src_raj);
-    const int hh       = static_cast<int>(angle) / 10000;
-    const int mm       = (static_cast<int>(angle) / 100) % 100;
-    const double ss    = angle - (static_cast<double>(mm) * 100.0) -
-                         (static_cast<double>(hh) * 10000.0);
+    const auto [hh, mm, ss] = detail::split_packed(src_raj);
     return static_cast<double>(hh) + (static_cast<double>(mm) / 60.0) +
            (ss / 3600.0);
 }
@@ -243,14 +279,10 @@ dms_to_rad(int deg, int minutes, double sec) noexcept {
 /// Convert packed SIGPROC Declination (ddmmss.ss) to decimal degrees in [-90,
 /// +90].
 [[nodiscard]] inline double dec_to_degrees(double src_dej) noexcept {
-    const bool negative = std::signbit(src_dej) || src_dej < 0.0;
-    const double angle  = std::abs(src_dej);
-    const int dd        = static_cast<int>(angle) / 10000;
-    const int mm        = (static_cast<int>(angle) / 100) % 100;
-    const double ss     = angle - (static_cast<double>(mm) * 100.0) -
-                          (static_cast<double>(dd) * 10000.0);
-    const double deg    = static_cast<double>(dd) +
-                          (static_cast<double>(mm) / 60.0) + (ss / 3600.0);
+    const bool negative     = std::signbit(src_dej) || src_dej < 0.0;
+    const auto [dd, mm, ss] = detail::split_packed(src_dej);
+    const double deg        = static_cast<double>(dd) +
+                              (static_cast<double>(mm) / 60.0) + (ss / 3600.0);
     return negative ? -deg : deg;
 }
 
@@ -260,8 +292,9 @@ dms_to_rad(int deg, int minutes, double sec) noexcept {
 }
 
 /// Convert integer Modified Julian Date (MJD) to Gregorian calendar date
-/// "YYYY-MM-DD".
+/// "YYYY-MM-DD". Dates more than 100 million days from MJD 0 are clamped.
 [[nodiscard]] inline std::string mjd_to_gregorian(int mjd) {
+    mjd = std::clamp(mjd, -detail::kMaxCalendarDays, detail::kMaxCalendarDays);
     const int jd    = mjd + 2400001;
     const int a     = jd + 32044;
     const int b     = ((4 * a) + 3) / 146097;
@@ -277,7 +310,8 @@ dms_to_rad(int deg, int minutes, double sec) noexcept {
 
 /// Convert double MJD (fractional day) to Gregorian calendar date "YYYY-MM-DD".
 [[nodiscard]] inline std::string mjd_to_gregorian(double mjd) {
-    return mjd_to_gregorian(static_cast<int>(std::floor(mjd)));
+    return mjd_to_gregorian(
+        static_cast<int>(std::floor(detail::calendar_mjd(mjd))));
 }
 
 /// Convert a Modified Julian Date to an ISO 8601 UTC time,
@@ -285,6 +319,7 @@ dms_to_rad(int deg, int minutes, double sec) noexcept {
 /// are not inserted.
 [[nodiscard]] inline std::string mjd_to_iso8601(double mjd) {
     constexpr std::int64_t kMicrosPerDay = 86400LL * 1000000LL;
+    mjd                                  = detail::calendar_mjd(mjd);
     auto day    = static_cast<std::int64_t>(std::floor(mjd));
     auto micros = static_cast<std::int64_t>(std::llround(
         (mjd - static_cast<double>(day)) * static_cast<double>(kMicrosPerDay)));
@@ -306,8 +341,8 @@ dms_to_rad(int deg, int minutes, double sec) noexcept {
 [[nodiscard]] inline std::time_t mjd_to_time(double mjd) noexcept {
     constexpr double kUnixEpochMjd = 40587.0;
     constexpr double kSecondsInDay = 86400.0;
-    return static_cast<std::time_t>(
-        std::floor(((mjd - kUnixEpochMjd) * kSecondsInDay) + 1e-6));
+    return static_cast<std::time_t>(std::floor(
+        ((detail::calendar_mjd(mjd) - kUnixEpochMjd) * kSecondsInDay) + 1e-6));
 }
 
 /// Format a duration in seconds into a human-readable string (e.g. "45.0

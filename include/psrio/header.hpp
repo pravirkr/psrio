@@ -2,6 +2,7 @@
 
 #include "psrio/astro.hpp"
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/finite.hpp"
 #include "psrio/detail/mmap.hpp"
 #include "psrio/formats/sigproc/header.hpp"
 
@@ -189,26 +190,30 @@ Header::from_sigproc(const formats::sigproc::FilterbankHeader& raw,
     hdr.source      = raw.source_name.value_or("Fake");
     hdr.telescope   = std::string(raw.telescope_name());
     hdr.backend     = std::string(raw.machine_name());
-    hdr.raj         = raw.src_raj.value_or(0.0);
-    hdr.dej         = raw.src_dej.value_or(0.0);
+    hdr.raj         = detail::known(raw.src_raj).value_or(0.0);
+    hdr.dej         = detail::known(raw.src_dej).value_or(0.0);
     hdr.ra          = raw.ra_string();
     hdr.dec         = raw.dec_string();
-    hdr.az_start    = raw.az_start.value_or(0.0);
-    hdr.za_start    = raw.za_start.value_or(0.0);
-    hdr.period      = raw.period.value_or(0.0);
+    hdr.az_start    = detail::known(raw.az_start).value_or(0.0);
+    hdr.za_start    = detail::known(raw.za_start).value_or(0.0);
+    hdr.period      = detail::known(raw.period).value_or(0.0);
     hdr.ibeam       = raw.ibeam.value_or(0);
+    hdr.nbeams      = raw.nbeams.value_or(0);
     hdr.data_type   = (raw.data_type.has_value() && *raw.data_type == 2)
                           ? "time series"
                           : std::string(raw.data_type_name());
 
-    if (raw.nbits <= 4 && raw.nchans == 1) {
+    // A missing or unsupported nbits leaves the sample count at 0.
+    const bool sub_byte = raw.nbits == 1 || raw.nbits == 2 || raw.nbits == 4;
+    const bool whole    = raw.nbits == 8 || raw.nbits == 16 || raw.nbits == 32;
+    if (sub_byte && raw.nchans == 1) {
         hdr.nsamples =
             (raw.data_bytes * 8U) / static_cast<std::uint64_t>(raw.nbits);
     } else {
         try {
             hdr.nsamples = raw.nsamples();
         } catch (...) {
-            if (raw.nbits >= 8 && raw.nchans == 1) {
+            if (whole && raw.nchans == 1) {
                 hdr.nsamples = raw.data_bytes /
                                (static_cast<std::uint64_t>(raw.nbits) / 8U);
             } else {

@@ -1,4 +1,5 @@
 #include "psrio/common/concepts.hpp"
+#include "psrio/detail/exceptions.hpp"
 #include "psrio/formats/presto.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -8,9 +9,11 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -158,6 +161,11 @@ TEST_CASE("presto TimeSeriesReader streams floats and exposes zero-copy views",
     REQUIRE(viewed[1] == 7.5F);
     REQUIRE(viewed[2] == 9.0F);
     REQUIRE(viewed[3] == 10.5F);
+    REQUIRE(reader.tell() == 8U);
+    // The end of the request does not fit in 64 bits.
+    REQUIRE_THROWS_AS(
+        reader.view_samples(std::numeric_limits<std::uint64_t>::max()),
+        psrio::ValidationError);
     REQUIRE(reader.tell() == 8U);
 
     // Seek and tell

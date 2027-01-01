@@ -1,14 +1,19 @@
 #include "psrio/detail/mmap.hpp"
 #include "psrio/psrio.hpp"
+#include "sigproc_bytes.hpp"
 
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <ios>
 #include <span>
 #include <string>
 #include <string_view>
@@ -23,6 +28,39 @@ namespace {
 [[nodiscard]] std::filesystem::path test_data_path(std::string_view filename) {
     return std::filesystem::path(PSRIO_TEST_DATA_DIR) / filename;
 }
+
+/// A single-channel SIGPROC file without data_type, plus @p payload zeros.
+class TimFile {
+public:
+    explicit TimFile(const psrio::test::SigprocBytes& header,
+                     std::size_t payload = 96)
+        : m_path(std::filesystem::temp_directory_path() /
+                 ("psrio-tim-" +
+                  std::to_string(std::chrono::steady_clock::now()
+                                     .time_since_epoch()
+                                     .count()) +
+                  ".tim")) {
+        const std::vector<char> zeros(payload);
+        std::ofstream out(m_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(header.out.data()),
+                  static_cast<std::streamsize>(header.out.size()));
+        out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+        REQUIRE(out.good());
+    }
+    ~TimFile() {
+        std::error_code ec;
+        std::filesystem::remove(m_path, ec);
+    }
+    TimFile(const TimFile&)            = delete;
+    TimFile& operator=(const TimFile&) = delete;
+    TimFile(TimFile&&)                 = delete;
+    TimFile& operator=(TimFile&&)      = delete;
+
+    [[nodiscard]] const std::filesystem::path& path() const { return m_path; }
+
+private:
+    std::filesystem::path m_path;
+};
 
 } // namespace
 
@@ -556,4 +594,99 @@ TEST_CASE("Header::make_inf produces valid parseable PRESTO metadata",
 
     std::error_code ec;
     std::filesystem::remove(tmp_inf, ec);
+}
+
+TEST_CASE("A time series with an unusable nbits is rejected",
+          "[timeseries][sigproc]") {
+    const auto header = [](std::int32_t nbits) {
+        psrio::test::SigprocBytes bytes;
+        bytes.string("HEADER_START");
+        bytes.key_i32("data_type", 2);
+        bytes.key_i32("nchans", 1);
+        if (nbits != 0) {
+            bytes.key_i32("nbits", nbits);
+        }
+        bytes.key_f64("tsamp", 1.0);
+        bytes.string("HEADER_END");
+        return bytes;
+    };
+    for (const std::int32_t nbits : {0, 3, 5, 6, 7, 12, 64, -32}) {
+        CAPTURE(nbits);
+        const TimFile file(header(nbits));
+        CHECK_THROWS_AS(psrio::TimeSeriesReader(file.path()),
+                        psrio::ValidationError);
+        // The header alone can still be looked at.
+        const auto hdr = psrio::Header::from_file(file.path());
+        CHECK(hdr.nbits == nbits);
+        CHECK(hdr.nsamples == 0U);
+    }
+    for (const std::int32_t nbits : {1, 2, 4, 8, 16, 32}) {
+        CAPTURE(nbits);
+        const TimFile file(header(nbits));
+        psrio::TimeSeriesReader reader(file.path());
+        CHECK(reader.nsamples() == 768U / static_cast<unsigned>(nbits));
+        CHECK(reader.read_samples(8).size() == 8U);
+        CHECK(psrio::Header::from_file(file.path()).nsamples ==
+              reader.nsamples());
+    }
+}
+
+TEST_CASE("A time series needs a positive sample time", "[timeseries]") {
+    const std::vector<double> bad{0.0, -64e-6};
+    const auto tim_header = [](const std::vector<double>& tsamp) {
+        psrio::test::SigprocBytes header;
+        header.string("HEADER_START");
+        header.key_i32("nchans", 1);
+        header.key_i32("nbits", 8);
+        for (const double value : tsamp) {
+            header.key_f64("tsamp", value);
+        }
+        header.string("HEADER_END");
+        return header;
+    };
+    CHECK(psrio::TimeSeriesReader(TimFile(tim_header({64e-6})).path())
+              .nsamples() == 96U);
+    const TimFile missing(tim_header({}));
+    CHECK_THROWS_AS(psrio::TimeSeriesReader(missing.path()),
+                    psrio::FormatError);
+    CHECK(psrio::Header::from_file(missing.path()).tsamp == 0.0);
+    for (const double value : bad) {
+        const TimFile file(tim_header({value}));
+        CHECK_THROWS_AS(psrio::TimeSeriesReader(file.path()),
+                        psrio::FormatError);
+        CHECK(psrio::Header::from_file(file.path()).tsamp == value);
+    }
+
+    const auto dir =
+        std::filesystem::temp_directory_path() /
+        ("psrio-inf-" +
+         std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir);
+    const auto dat = dir / "x.dat";
+    std::ofstream(dat, std::ios::binary) << std::string(16, '\0');
+    const auto write_inf = [&dir](const std::string& width) {
+        std::ofstream(dir / "x.inf")
+            << " Number of bins in the time series      =  4\n"
+            << (width.empty() ? ""
+                              : " Width of each time series bin (sec)    =  " +
+                                    width + "\n");
+    };
+    write_inf("6.4e-05");
+    CHECK(psrio::TimeSeriesReader(dat).nsamples() == 4U);
+    CHECK(psrio::formats::presto::TimeSeriesReader(dat).header().nsamples ==
+          4U);
+    for (const std::string width : {"", "0", "-6.4e-05"}) {
+        CAPTURE(width);
+        write_inf(width);
+        CHECK_THROWS_AS(psrio::TimeSeriesReader(dat), psrio::FormatError);
+        CHECK_THROWS_AS(psrio::formats::presto::TimeSeriesReader(dat),
+                        psrio::FormatError);
+        CHECK(psrio::Header::from_file(dir / "x.inf").tsamp <= 0.0);
+    }
+    std::filesystem::remove(dir / "x.inf");
+    CHECK_THROWS_AS(psrio::TimeSeriesReader(dat), psrio::IoError);
+    CHECK_THROWS_AS(psrio::formats::presto::TimeSeriesReader(dat),
+                    psrio::IoError);
+    std::filesystem::remove_all(dir);
 }

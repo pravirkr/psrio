@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21...3.30)
 
 project(
   psrio
-  VERSION 0.7.7
+  VERSION 0.8.0
   LANGUAGES CXX
   DESCRIPTION "High-Performance Header-Only Pulsar & FRB I/O Library"
 )
@@ -149,9 +149,15 @@ if(PSRIO_WITH_PSRDADA)
   add_library(psrio::psrdada ALIAS psrio_psrdada)
   set_target_properties(psrio_psrdada PROPERTIES EXPORT_NAME psrdada)
   target_compile_features(psrio_psrdada INTERFACE cxx_std_20)
+  # PSRDADA is named in the build interface only. The installed config finds it
+  # again, so that no path of this machine ends up in the package.
   if(PSRDADA_INCLUDE_DIR AND PSRDADA_LIBRARY)
-    target_include_directories(psrio_psrdada INTERFACE ${PSRDADA_INCLUDE_DIR})
-    target_link_libraries(psrio_psrdada INTERFACE ${PROJECT_NAME} ${PSRDADA_LIBRARY})
+    target_include_directories(
+      psrio_psrdada SYSTEM INTERFACE $<BUILD_INTERFACE:${PSRDADA_INCLUDE_DIR}>
+    )
+    target_link_libraries(
+      psrio_psrdada INTERFACE ${PROJECT_NAME} $<BUILD_INTERFACE:${PSRDADA_LIBRARY}>
+    )
   else()
     if(NOT TARGET psrdada)
       enable_language(C)

@@ -3,10 +3,12 @@
 #include "psrio/detail/exceptions.hpp"
 #include "psrio/detail/finite.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <fmt/format.h>
+#include <limits>
 #include <string_view>
 
 namespace psrio::detail {
@@ -30,7 +32,9 @@ inline constexpr double kSampleGapAbsolute = 1.0e-8;
 ///
 /// The gap is `(next_tstart - tend) * 86400`, with
 /// `tend = tstart + (nsamples - 1) * tsamp / 86400`. It must match @p tsamp
-/// within `1e-8 + 0.1 * abs(tsamp)`.
+/// within `1e-8 + 0.1 * abs(tsamp)`, plus what the MJDs themselves cannot
+/// resolve: half a unit in the last place for each of the two start times and
+/// for `tend`, together about 0.9 us.
 /// @throws FormatError when the times are not finite or the gap is not one
 ///         sample.
 inline void require_sample_gap(double tstart,
@@ -46,10 +50,14 @@ inline void require_sample_gap(double tstart,
     }
     const double end =
         tstart + ((static_cast<double>(nsamples) - 1.0) * tsamp / 86400.0);
-    const double gap = (next_tstart - end) * 86400.0;
-    const double limit =
-        kSampleGapAbsolute + (kSampleGapTolerance * std::abs(tsamp));
-    if (!(std::abs(gap - tsamp) <= limit)) {
+    const double gap    = (next_tstart - end) * 86400.0;
+    const double latest = std::max(std::abs(tstart), std::abs(next_tstart));
+    const double ulp =
+        std::nextafter(latest, std::numeric_limits<double>::max()) - latest;
+    const double limit = kSampleGapAbsolute +
+                         (kSampleGapTolerance * std::abs(tsamp)) +
+                         (1.5 * ulp * 86400.0);
+    if (!is_finite(gap) || std::abs(gap - tsamp) > limit) {
         throw FormatError(fmt::format(
             "psrio: {} is not contiguous; the gap is {} s and one sample is "
             "{} s",
@@ -84,7 +92,7 @@ inline void require_split_mjd_gap(std::int64_t imjd1,
     const double error = delta - span;
     const double limit =
         kSampleGapAbsolute + (kSampleGapTolerance * std::abs(tsamp));
-    if (!(std::abs(error) <= limit)) {
+    if (!is_finite(error) || std::abs(error) > limit) {
         throw FormatError(fmt::format(
             "psrio: {} is not contiguous; the gap is {} s and one sample is "
             "{} s",

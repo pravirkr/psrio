@@ -181,11 +181,10 @@ private:
 
     [[nodiscard]] static std::int64_t parse_integer(double parsed,
                                                     std::string_view key) {
-        if (std::trunc(parsed) != parsed ||
-            parsed >
-                static_cast<double>(std::numeric_limits<std::int64_t>::max()) ||
-            parsed <
-                static_cast<double>(std::numeric_limits<std::int64_t>::min())) {
+        // 2^63 is the first double past the largest integer.
+        constexpr double kLimit = 9223372036854775808.0;
+        if (std::trunc(parsed) != parsed || parsed >= kLimit ||
+            parsed < -kLimit) {
             throw FormatError(
                 fmt::format("psrio: FITS keyword '{}' is not an integer", key));
         }
@@ -396,13 +395,17 @@ struct CellRange {
                               "axis length");
     }
     const auto bitpix = header.integer("BITPIX");
-    if (bitpix == 0 || bitpix % 8 != 0) {
-        throw FormatError(fmt::format(
-            "psrio: FITS BITPIX {} is not a whole number of bytes", bitpix));
+    if (bitpix != 8 && bitpix != 16 && bitpix != 32 && bitpix != 64 &&
+        bitpix != -32 && bitpix != -64) {
+        throw FormatError(
+            fmt::format("psrio: FITS BITPIX {} is not a FITS type", bitpix));
     }
-    const auto bytes_per = static_cast<std::uint64_t>(std::llabs(bitpix) / 8);
-    const auto pcount =
-        static_cast<std::uint64_t>(header.find_integer("PCOUNT").value_or(0));
+    const auto bytes_per  = static_cast<std::uint64_t>(std::abs(bitpix) / 8);
+    const auto heap_bytes = header.find_integer("PCOUNT").value_or(0);
+    if (heap_bytes < 0) {
+        throw FormatError("psrio: FITS PCOUNT is negative");
+    }
+    const auto pcount = static_cast<std::uint64_t>(heap_bytes);
     const auto gcount = header.find_integer("GCOUNT").value_or(1);
     if (gcount < 1) {
         throw FormatError("psrio: FITS GCOUNT must be positive");
@@ -861,17 +864,6 @@ inline std::span<const std::byte> read_cell(const Source& file,
     buffer.resize(static_cast<std::size_t>(range.nbytes));
     file.read(range.offset, buffer);
     return buffer;
-}
-
-/// View of the cell of @p column in @p row of an in-memory file.
-[[nodiscard]] inline std::span<const std::byte>
-column_cell(std::span<const std::byte> file,
-            const ParsedTable& table,
-            std::uint64_t row,
-            const Column& column) {
-    const auto range = locate_cell(Source(file), table, row, column);
-    return file.subspan(static_cast<std::size_t>(range.offset),
-                        static_cast<std::size_t>(range.nbytes));
 }
 
 [[nodiscard]] inline std::vector<int> parse_tdim(std::string_view text) {

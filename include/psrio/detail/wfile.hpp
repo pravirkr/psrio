@@ -81,6 +81,8 @@ public:
 
     /// Overlap file writes with caller computation on a dedicated thread.
     /// Safe to call right after construction before writing payload blocks.
+    /// After a failed background write every later write(), flush() and
+    /// close() throws that error, since the file has a hole.
     void set_async(bool enable, std::size_t queue_depth = 3U) {
         if (enable == m_async) {
             return;
@@ -89,7 +91,6 @@ public:
             m_depth  = std::max<std::size_t>(queue_depth, 1U);
             m_async  = true;
             m_stop   = false;
-            m_error  = nullptr;
             m_thread = std::thread([this] { worker(); });
         } else {
             stop_worker();
@@ -107,9 +108,14 @@ public:
             return;
         }
         if (m_async) {
+            {
+                const std::scoped_lock lock(m_mutex);
+                rethrow_error();
+            }
             write_async(bytes);
             return;
         }
+        rethrow_error();
         if (m_pending.empty() && bytes.size() >= m_buffer_limit) {
             write_all(bytes);
             return;
@@ -139,9 +145,10 @@ public:
             m_space_cv.wait(lock, [this] {
                 return (m_queue.empty() && !m_writing) || m_error;
             });
-            rethrow_locked();
+            rethrow_error();
             return;
         }
+        rethrow_error();
         if (!m_pending.empty()) {
             write_all(m_pending);
             m_pending.clear();
@@ -152,6 +159,7 @@ public:
     /// @throws psrio::IoError if flushing or closing fails.
     void close() {
         if (m_fd < 0) {
+            join_worker(); // set_async() may have been called while closed
             return;
         }
         std::exception_ptr flush_err;
@@ -159,13 +167,18 @@ public:
             if (m_async) {
                 submit_pending();
                 stop_worker();
-            } else if (!m_pending.empty()) {
-                write_all(m_pending);
-                m_pending.clear();
+            } else {
+                rethrow_error();
+                if (!m_pending.empty()) {
+                    write_all(m_pending);
+                    m_pending.clear();
+                }
             }
             evict_cache_final();
         } catch (...) {
             flush_err = std::current_exception();
+            // submit_pending() may have thrown before the thread was joined.
+            join_worker();
         }
         const int fd    = std::exchange(m_fd, -1);
         const int rc    = ::close(fd);
@@ -186,9 +199,11 @@ private:
                 other.submit_pending();
                 other.stop_worker();
             } catch (...) {
-                // Best-effort drain on move.
+                // The error moves along with the file.
+                other.join_worker();
             }
         }
+        m_error          = std::exchange(other.m_error, nullptr);
         m_fd             = std::exchange(other.m_fd, -1);
         m_drop_cache     = other.m_drop_cache;
         m_buffer_limit   = other.m_buffer_limit;
@@ -244,13 +259,18 @@ private:
         std::unique_lock lock(m_mutex);
         m_space_cv.wait(lock,
                         [this] { return m_queue.size() < m_depth || m_error; });
-        rethrow_locked();
+        rethrow_error();
         m_queue.push_back(std::move(chunk));
         lock.unlock();
         m_work_cv.notify_one();
     }
 
     void stop_worker() {
+        join_worker();
+        rethrow_error();
+    }
+
+    void join_worker() noexcept {
         if (!m_async) {
             return;
         }
@@ -264,16 +284,14 @@ private:
         }
         m_async = false;
         m_spare.clear();
-        if (m_error) {
-            const auto err = std::exchange(m_error, nullptr);
-            std::rethrow_exception(err);
-        }
     }
 
-    void rethrow_locked() {
+    /// Throw the background write's error, and keep it: the queue behind it
+    /// was dropped, so the file cannot be continued. Call it with m_mutex held
+    /// while the thread runs.
+    void rethrow_error() const {
         if (m_error) {
-            const auto err = std::exchange(m_error, nullptr);
-            std::rethrow_exception(err);
+            std::rethrow_exception(m_error);
         }
     }
 

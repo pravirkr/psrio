@@ -2,20 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.8.0] - Unreleased
+## [0.8.0] - 2027-01-01
 
-- **PSRDADA `RingStream`**: a reader that stays attached to a ring over many observations and leases its pages without copying.
-  - `next_observation()`, `next_page()`, and `finish_observation()` take an optional timeout and stop flag, return on signals, and can be repeated after an interruption.
-  - `PageLease` returns a slot to the writer when released or destroyed. `data_slots()` gives the slot addresses for GPU registration and `occupancy()` the ring counters.
-  - Works with writers that lock the ring once or for each observation, and with rings that have several readers.
-- **PSRDADA `RingHeader`**: parses multi-beam, multi-polarisation headers in `TF`, `TFBP`, `BPFT`, and `BPTF` order. `HeaderDialect` selects standard or CRAFT keyword units.
-- **PSRDADA `RingReader`**:
-  - `tstart()`, `raj()`, and `dej()` report `MJD_START` (advanced by `OBS_OFFSET`), `RA`, and `DEC` when present.
-  - Fixed a new reader getting an old header when the writer had stayed attached. It now continues where the previous reader stopped and skips the rest of a partly read observation.
-
-- **Infinite and NaN header values**:
-  - Checks for them now also work when a consumer compiles with `-ffast-math`, which disables `std::isfinite` and `std::isnan`.
-  - SIGPROC, PRESTO, GUPPI, and DADA headers with an infinite or NaN time, frequency, or DM are now rejected, as PSRFITS and FBH5 already were.
+- **PSRDADA**:
+  - `RingStream` stays attached to a ring over many observations and leases its pages without copying, with timeouts and a stop flag. Works with writers that lock the ring once or per observation, and with several readers. Example in `docs/psrdada.md`.
+  - `RingHeader` parses multi-beam, multi-polarisation headers in `TF`, `TFBP`, `BPFT`, and `BPTF` order, in standard or CRAFT keyword units.
+  - `RingReader` continues where the previous reader stopped instead of returning an old header, and reports `MJD_START`, `RA`, and `DEC`.
+  - The installed `psrio::psrdada` target finds PSRDADA in the consuming project.
+- **Stricter input checks**:
+  - Every reader, `MemoryBlock`, and `MemoryBaseband` requires a positive sample time, so a PRESTO `.dat` no longer opens without its `.inf`. `psrio inspect` still shows such files.
+  - Infinite or NaN times, frequencies, and DMs are rejected in every format, also under `-ffast-math`. An infinite or NaN pointing or period counts as missing.
+  - Damaged or truncated files throw a `psrio::Error` instead of crashing or hanging. DADA numbers must be whole words (`TSAMP 64us` is an error).
+- **Wrong samples or metadata, fixed**:
+  - Lazy `FilterbankStream` reads after `seek()` or `skip()`, and `read_bytes()` across files.
+  - `foff` of PSRFITS files with a 32-bit `DAT_FREQ`. PSRFITS 16-bit samples in a byte column with a transposed `TDIM` are now rejected.
+  - A copied `MemoryBlock` pointed into the samples of the original.
+- **SIGPROC I/O**: read-ahead starts at the sample asked for instead of the file start, and contiguous files with 1 to 2 us sampling join again.
+- **Removed** `psrio::DigitizationInfo` and the duplicate `BitsInfo` getters: use `BitsInfo`, `bit_factor()` for `bitfact()`, and `nbits()` for `get_nbits()`, likewise for the other `get_` names.
 
 ## [0.7.7] - 2026-12-29
 

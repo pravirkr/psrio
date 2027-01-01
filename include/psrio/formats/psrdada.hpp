@@ -526,7 +526,9 @@ read_header(ipcbuf_t* ring, const WaitLimits& limits, std::string& text) {
         continue_headers(ring);
         std::uint64_t nbytes = 0;
         const char* page     = open_page(ring, nbytes);
-        text.assign(page, strnlen(page, static_cast<std::size_t>(nbytes)));
+        const std::span<const char> header(page,
+                                           static_cast<std::size_t>(nbytes));
+        text.assign(header.begin(), std::ranges::find(header, '\0'));
         clear_page(ring);
         acknowledge_starts(ring);
         if (nbytes != 0U) {

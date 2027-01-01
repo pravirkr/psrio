@@ -3,6 +3,7 @@
 #include "psrio/astro.hpp"
 #include "psrio/common/types.hpp"
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/finite.hpp"
 #include "psrio/detail/mmap.hpp"
 #include "psrio/detail/packed_bits.hpp"
 #include "psrio/detail/readahead.hpp"
@@ -148,12 +149,12 @@ public:
 
     /// Right ascension packed sexagesimal (HHMMSS.ss), or 0.0.
     [[nodiscard]] double raj() const noexcept {
-        return m_header.src_raj.value_or(0.0);
+        return ::psrio::detail::known(m_header.src_raj).value_or(0.0);
     }
 
     /// Declination packed sexagesimal (+-DDMMSS.ss), or 0.0.
     [[nodiscard]] double dej() const noexcept {
-        return m_header.src_dej.value_or(0.0);
+        return ::psrio::detail::known(m_header.src_dej).value_or(0.0);
     }
 
     /// Total observing bandwidth across all channels, in MHz.
@@ -200,17 +201,21 @@ public:
         m_read_ahead_blocks = std::max<std::size_t>(blocks, 1U);
     }
 
-    /// Start streaming payload bytes from the start of the file on a
-    /// background thread before the first read.
-    void prefetch_start() {
-        if (!m_prefetch || m_ahead != nullptr ||
-            m_header.header_bytes >= m_file.size()) {
+    /// Start streaming payload bytes from @p start_sample on a background
+    /// thread before the first read.
+    void prefetch_start(std::uint64_t start_sample = 0) {
+        if (!m_prefetch || start_sample >= nsamples()) {
             return;
         }
+        const auto at = m_header.header_bytes +
+                        (start_sample * m_header.bytes_per_sample());
+        if (stream_serves(at, 0U)) {
+            return;
+        }
+        m_ahead.reset();
         m_file.ensure_open();
         m_ahead = std::make_unique<::psrio::detail::ReadAhead>(
-            m_file.duplicate(), m_header.header_bytes, m_file.size(),
-            m_read_ahead_blocks);
+            m_file.duplicate(), at, m_file.size(), m_read_ahead_blocks);
     }
 
     /// Stop reading ahead and free its buffers, for example once a stream
@@ -363,6 +368,11 @@ private:
     [[nodiscard]] std::span<const std::byte> mapped_bytes(std::uint64_t offset,
                                                           std::uint64_t nbytes);
 
+    /// True when the read-ahead stream reaches file offset @p at without
+    /// first reading more than its window of unused bytes.
+    [[nodiscard]] bool stream_serves(std::uint64_t at,
+                                     std::uint64_t nbytes) const noexcept;
+
     /// Copy payload bytes [offset, offset + dest.size()) into @p dest.
     void read_payload(std::uint64_t offset, std::span<std::byte> dest);
 
@@ -504,6 +514,13 @@ FilterbankReader::mapped_bytes(std::uint64_t offset, std::uint64_t nbytes) {
                            static_cast<std::size_t>(nbytes));
 }
 
+inline bool
+FilterbankReader::stream_serves(std::uint64_t at,
+                                std::uint64_t nbytes) const noexcept {
+    return m_ahead != nullptr && m_ahead->covers(at, nbytes) &&
+           at - m_ahead->position() <= m_ahead->window_bytes();
+}
+
 inline void FilterbankReader::read_payload(std::uint64_t offset,
                                            std::span<std::byte> dest) {
     m_file.ensure_open();
@@ -513,7 +530,7 @@ inline void FilterbankReader::read_payload(std::uint64_t offset,
         throw FormatError("psrio: sample offset is outside the payload");
     }
     const auto at = start + offset;
-    if (m_ahead != nullptr && !m_ahead->covers(at, dest.size())) {
+    if (!stream_serves(at, dest.size())) {
         m_ahead.reset();
     }
     if (m_ahead == nullptr && m_prefetch && at == m_read_end && !dest.empty()) {

@@ -50,14 +50,33 @@ struct BasebandLayout {
     }
 }
 
-[[nodiscard]] inline std::uint64_t sample_bits(const BasebandLayout& layout) {
-    if (layout.nants == 0U || layout.nchan == 0U || layout.npol == 0U ||
-        (layout.ndim != 1 && layout.ndim != 2)) {
+/// @throws ValidationError if the product does not fit in 64 bits.
+[[nodiscard]] inline std::uint64_t geometry_mul(std::uint64_t left,
+                                                std::uint64_t right) {
+    if (left != 0U &&
+        right > std::numeric_limits<std::uint64_t>::max() / left) {
+        throw ValidationError("psrio: baseband geometry is too large");
+    }
+    return left * right;
+}
+
+/// Values in one time sample: `nants * nchan * npol`.
+[[nodiscard]] inline std::uint64_t
+geometry_values(std::uint64_t nants, std::uint64_t nchan, std::uint64_t npol) {
+    if (nants == 0U || nchan == 0U || npol == 0U) {
         throw ValidationError("psrio: baseband geometry is empty");
     }
-    const auto bits = static_cast<std::uint64_t>(component_bits(layout.nbit));
-    return layout.nants * layout.nchan * layout.npol *
-           static_cast<std::uint64_t>(layout.ndim) * bits;
+    return geometry_mul(geometry_mul(nants, nchan), npol);
+}
+
+[[nodiscard]] inline std::uint64_t sample_bits(const BasebandLayout& layout) {
+    if (layout.ndim != 1 && layout.ndim != 2) {
+        throw ValidationError("psrio: baseband geometry is empty");
+    }
+    const auto bits = static_cast<std::uint64_t>(component_bits(layout.nbit)) *
+                      static_cast<std::uint64_t>(layout.ndim);
+    return geometry_mul(
+        geometry_values(layout.nants, layout.nchan, layout.npol), bits);
 }
 
 [[nodiscard]] inline std::uint64_t sample_stride(const BasebandLayout& layout) {
@@ -71,10 +90,7 @@ struct BasebandLayout {
 
 [[nodiscard]] inline std::uint64_t
 values_per_sample(const BasebandLayout& layout) {
-    if (layout.nants == 0U || layout.nchan == 0U || layout.npol == 0U) {
-        throw ValidationError("psrio: baseband geometry is empty");
-    }
-    return layout.nants * layout.nchan * layout.npol;
+    return geometry_values(layout.nants, layout.nchan, layout.npol);
 }
 
 inline void apply_offset_binary(std::span<std::byte> bytes) {

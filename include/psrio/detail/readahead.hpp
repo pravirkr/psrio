@@ -69,10 +69,11 @@ public:
     }
 
     /// True when read(@p offset, ...) can be served: @p offset is not before
-    /// the bytes already handed out and lies inside the streamed range.
+    /// the bytes already handed out and lies inside the streamed range. False
+    /// after a failed read, so that the caller starts again from the file.
     [[nodiscard]] bool covers(std::uint64_t offset,
                               std::uint64_t nbytes) const noexcept {
-        return offset >= m_position && offset <= m_end &&
+        return !m_failed && offset >= m_position && offset <= m_end &&
                nbytes <= m_end - offset;
     }
 
@@ -99,6 +100,7 @@ public:
             m_ready_cv.wait(lock,
                             [this] { return !m_ready.empty() || m_error; });
             if (m_ready.empty()) {
+                m_failed = true;
                 std::rethrow_exception(m_error);
             }
             auto& block     = m_ready.front();
@@ -176,6 +178,7 @@ private:
     std::deque<Block> m_ready;
     std::vector<std::vector<std::byte>> m_spare;
     std::exception_ptr m_error;
+    bool m_failed{false}; // m_error has reached the caller
     bool m_stop{false};
     // Last: started after, and joined before, everything it uses.
     std::thread m_thread;

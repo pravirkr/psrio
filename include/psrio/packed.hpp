@@ -65,37 +65,21 @@ public:
     }
 
     [[nodiscard]] constexpr int nbits() const noexcept { return m_nbits; }
-    [[nodiscard]] constexpr int get_nbits() const noexcept { return m_nbits; }
 
     [[nodiscard]] constexpr std::size_t itemsize() const noexcept {
-        return m_itemsize;
-    }
-    [[nodiscard]] constexpr std::size_t get_itemsize() const noexcept {
         return m_itemsize;
     }
 
     [[nodiscard]] constexpr bool can_pack_unpack() const noexcept {
         return m_nbits == 1 || m_nbits == 2 || m_nbits == 4;
     }
-    [[nodiscard]] constexpr bool get_can_pack_unpack() const noexcept {
-        return can_pack_unpack();
-    }
 
     [[nodiscard]] constexpr std::size_t bit_factor() const noexcept {
         return can_pack_unpack() ? (8U / static_cast<std::size_t>(m_nbits))
                                  : 1U;
     }
-    [[nodiscard]] constexpr std::size_t bitfact() const noexcept {
-        return bit_factor();
-    }
-    [[nodiscard]] constexpr std::size_t get_bitfact() const noexcept {
-        return bit_factor();
-    }
 
     [[nodiscard]] static constexpr std::uint64_t digi_min() noexcept {
-        return 0U;
-    }
-    [[nodiscard]] static constexpr std::uint64_t get_digi_min() noexcept {
         return 0U;
     }
 
@@ -105,31 +89,19 @@ public:
         }
         return (1ULL << static_cast<unsigned>(m_nbits)) - 1ULL;
     }
-    [[nodiscard]] constexpr std::uint64_t get_digi_max() const noexcept {
-        return digi_max();
-    }
 
     [[nodiscard]] constexpr float digi_mean() const noexcept {
         return static_cast<float>(
             static_cast<double>(1ULL << static_cast<unsigned>(m_nbits - 1)) -
             0.5);
     }
-    [[nodiscard]] constexpr float get_digi_mean() const noexcept {
-        return digi_mean();
-    }
 
     [[nodiscard]] constexpr float digi_sigma() const noexcept {
-        return m_digi_sigma;
-    }
-    [[nodiscard]] constexpr float get_digi_sigma() const noexcept {
         return m_digi_sigma;
     }
 
     [[nodiscard]] constexpr float digi_scale() const noexcept {
         return digi_mean() / m_digi_sigma;
-    }
-    [[nodiscard]] constexpr float get_digi_scale() const noexcept {
-        return digi_scale();
     }
 
 private:
@@ -137,8 +109,6 @@ private:
     std::size_t m_itemsize{1};
     float m_digi_sigma{6.0F};
 };
-
-using DigitizationInfo = BitsInfo;
 
 // -----------------------------------------------------------------------------
 // Bulk Unpacking Routines

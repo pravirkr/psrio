@@ -538,6 +538,21 @@ TEST_CASE("ReadAhead serves forward ranges across aligned blocks",
     CHECK_FALSE(ahead.covers(37002, 1));
 }
 
+TEST_CASE("A failed read-ahead does not affect later reads",
+          "[sigproc][reader][readahead]") {
+    const std::vector<std::uint8_t> samples(3000, 7);
+    const TempFile file(file_8bit(samples, 3).out);
+    const auto size = std::filesystem::file_size(file.path());
+    FilterbankReader reader(file.path());
+    // The file is short for a while, as if the disk had failed.
+    std::filesystem::resize_file(file.path(), size - 2000U);
+    reader.prefetch_start();
+    CHECK_THROWS_AS(reader.read_samples<float>(1000), psrio::IoError);
+    CHECK(reader.tell() == 0U);
+    std::filesystem::resize_file(file.path(), size);
+    CHECK(reader.read_samples<float>(1000).size() == 3000U);
+}
+
 TEST_CASE("a header is read from a prefix of the file", "[sigproc][reader]") {
     std::vector<std::uint8_t> samples(3000, 7);
     const auto bytes = file_8bit(samples, 3);

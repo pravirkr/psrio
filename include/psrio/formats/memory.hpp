@@ -3,6 +3,7 @@
 #include "psrio/astro.hpp"
 #include "psrio/common/types.hpp"
 #include "psrio/detail/exceptions.hpp"
+#include "psrio/detail/finite.hpp"
 #include "psrio/detail/packed_bits.hpp"
 #include "psrio/detail/skip.hpp"
 #include "psrio/packed.hpp"
@@ -47,6 +48,8 @@ struct MemoryInfo {
 ///
 /// Supports both owning `std::vector<std::byte>` storage and non-owning
 /// `std::span<const std::byte>` zero-copy viewing.
+/// @throws ValidationError unless `tsamp` is positive and the bytes fill whole
+/// samples.
 class MemoryBlock {
 public:
     /// Construct with owned byte buffer.
@@ -68,6 +71,28 @@ public:
         init();
     }
 
+    /// A copy of an owning block owns its bytes; a copy of a view shares them.
+    MemoryBlock(const MemoryBlock& other)
+        : m_info(other.m_info),
+          m_type(other.m_type),
+          m_owned(other.m_owned),
+          m_bytes(m_owned.empty() ? other.m_bytes
+                                  : std::span<const std::byte>(m_owned)),
+          m_stride(other.m_stride),
+          m_nsamples(other.m_nsamples),
+          m_sample(other.m_sample),
+          m_apply_fswap(other.m_apply_fswap) {}
+    MemoryBlock& operator=(const MemoryBlock& other) {
+        if (this != &other) {
+            *this = MemoryBlock(other);
+        }
+        return *this;
+    }
+    // Moving a vector keeps its storage, so m_bytes stays valid.
+    MemoryBlock(MemoryBlock&&) noexcept            = default;
+    MemoryBlock& operator=(MemoryBlock&&) noexcept = default;
+    ~MemoryBlock()                                 = default;
+
     [[nodiscard]] const MemoryInfo& info() const noexcept { return m_info; }
 
     [[nodiscard]] std::string_view source_name() const noexcept {
@@ -78,8 +103,12 @@ public:
         return m_info.telescope;
     }
 
-    [[nodiscard]] double raj() const noexcept { return m_info.raj; }
-    [[nodiscard]] double dej() const noexcept { return m_info.dej; }
+    [[nodiscard]] double raj() const noexcept {
+        return detail::known(m_info.raj).value_or(0.0);
+    }
+    [[nodiscard]] double dej() const noexcept {
+        return detail::known(m_info.dej).value_or(0.0);
+    }
 
     [[nodiscard]] std::uint64_t nchans() const noexcept {
         return m_info.nchans;
@@ -327,6 +356,9 @@ private:
         if (m_info.nchans == 0U || m_info.nifs == 0U) {
             throw ValidationError(
                 "psrio: memory block needs at least one channel and IF");
+        }
+        if (!detail::is_finite(m_info.tsamp) || m_info.tsamp <= 0.0) {
+            throw ValidationError("psrio: memory block tsamp must be positive");
         }
         m_type = sample_type_from_nbits(m_info.nbits, m_info.samples_signed);
         const auto width = static_cast<std::uint64_t>(m_info.nbits);

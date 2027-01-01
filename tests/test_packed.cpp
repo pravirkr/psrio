@@ -217,9 +217,8 @@ TEST_CASE("write_sample modifies packed and unpacked samples in place",
     REQUIRE(ext.extract_sample(0, 1) == 9.0F);
 }
 
-TEST_CASE(
-    "BitsInfo and DigitizationInfo provide standard digitization constants",
-    "[packed][bits_info]") {
+TEST_CASE("BitsInfo provides standard digitization constants",
+          "[packed][bits_info]") {
     // Compile-time constexpr validation
     constexpr psrio::BitsInfo kConstexpr1Bit(1);
     static_assert(kConstexpr1Bit.nbits() == 1);
@@ -232,27 +231,17 @@ TEST_CASE(
     // 1-bit
     const psrio::BitsInfo b1(1);
     CHECK(b1.nbits() == 1);
-    CHECK(b1.get_nbits() == 1);
     CHECK(b1.itemsize() == 1U);
-    CHECK(b1.get_itemsize() == 1U);
     CHECK(b1.can_pack_unpack());
-    CHECK(b1.get_can_pack_unpack());
     CHECK(b1.bit_factor() == 8U);
-    CHECK(b1.bitfact() == 8U);
-    CHECK(b1.get_bitfact() == 8U);
     CHECK(b1.digi_min() == 0U);
-    CHECK(b1.get_digi_min() == 0U);
     CHECK(b1.digi_max() == 1U);
-    CHECK(b1.get_digi_max() == 1U);
     CHECK(b1.digi_mean() == 0.5F);
-    CHECK(b1.get_digi_mean() == 0.5F);
     CHECK(b1.digi_sigma() == 0.5F);
-    CHECK(b1.get_digi_sigma() == 0.5F);
     CHECK(b1.digi_scale() == 1.0F);
-    CHECK(b1.get_digi_scale() == 1.0F);
 
     // 2-bit
-    const psrio::DigitizationInfo b2(2);
+    const psrio::BitsInfo b2(2);
     CHECK(b2.nbits() == 2);
     CHECK(b2.itemsize() == 1U);
     CHECK(b2.can_pack_unpack());

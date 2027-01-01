@@ -1,8 +1,10 @@
 #include "psrio/astro.hpp"
 
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include <cmath>
 #include <numbers>
 #include <stdexcept>
 #include <string> // IWYU pragma: keep
@@ -138,4 +140,30 @@ TEST_CASE("dispersion delay calculation", "[astro]") {
     // Infinite reference frequency
     const double delay_inf = psrio::astro::dispersion_delay(kDm, 1000.0, 0.0);
     REQUIRE_THAT(delay_inf, WithinRel(0.4148808, 1e-5));
+}
+
+TEST_CASE("Values that are no coordinate or date convert to defined results",
+          "[astro]") {
+    using psrio::astro::dec_to_degrees;
+    using psrio::astro::dec_to_string;
+    using psrio::astro::deg_to_dms;
+    using psrio::astro::mjd_to_gregorian;
+    using psrio::astro::mjd_to_iso8601;
+    using psrio::astro::mjd_to_time;
+    using psrio::astro::ra_to_hours;
+    using psrio::astro::ra_to_string;
+    for (const double value : {1.0e300, -1.0e300, 3.0e9}) {
+        CAPTURE(value);
+        CHECK(ra_to_string(value) == "00:00:00.0000");
+        CHECK(dec_to_string(std::abs(value)) == "+00:00:00.0000");
+        CHECK(ra_to_hours(value) == 0.0);
+        CHECK(dec_to_degrees(value) == 0.0);
+        CHECK(deg_to_dms(value) == 0.0);
+    }
+    // Far dates are clamped to 100 million days.
+    CHECK(mjd_to_time(1.0e300) == mjd_to_time(1.0e8));
+    CHECK(mjd_to_time(-1.0e300) == mjd_to_time(-1.0e8));
+    CHECK(mjd_to_gregorian(1.0e300) == mjd_to_gregorian(100'000'000));
+    CHECK(mjd_to_gregorian(2'000'000'000) == mjd_to_gregorian(100'000'000));
+    CHECK(mjd_to_iso8601(1.0e300) == mjd_to_iso8601(1.0e8));
 }

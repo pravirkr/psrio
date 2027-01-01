@@ -317,17 +317,6 @@ window_timing(const ::psrio::detail::Mjd& stream_start,
     return out;
 }
 
-/// Time stamp of output sample @p sample (start of the sample).
-[[nodiscard]] inline ::psrio::detail::Mjd
-output_time(const ::psrio::detail::Mjd& stream_start,
-            std::uint64_t sample,
-            const DspsrBand& band) {
-    return stream_start +
-           (static_cast<double>(static_cast<std::int64_t>(sample) +
-                                (band.dedisperse ? band.zero_delay : 0)) /
-            band.rate);
-}
-
 /**
  * @brief Window of @p nsamples output samples centred on a burst.
  *

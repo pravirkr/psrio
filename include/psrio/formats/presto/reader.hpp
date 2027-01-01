@@ -3,6 +3,7 @@
 #include "psrio/detail/endian.hpp"
 #include "psrio/detail/exceptions.hpp"
 #include "psrio/detail/mmap.hpp"
+#include "psrio/detail/sample_time.hpp"
 #include "psrio/formats/presto/inf.hpp"
 #include "psrio/header.hpp"
 
@@ -120,11 +121,12 @@ inline TimeSeriesReader::TimeSeriesReader(const std::filesystem::path& path) {
         inf_path = path.string() + ".inf";
     }
 
-    if (std::filesystem::exists(inf_path)) {
-        m_header = parse_inf_file(inf_path);
-    } else {
-        m_header.filename = dat_path.stem().string();
+    if (!std::filesystem::exists(inf_path)) {
+        throw IoError(fmt::format("psrio: companion .inf file '{}' not found",
+                                  inf_path.string()));
     }
+    m_header = parse_inf_file(inf_path);
+    ::psrio::detail::require_sample_time(m_header.tsamp, inf_path.string());
 
     try {
         m_file = ::psrio::detail::MappedFile(dat_path);
@@ -218,7 +220,7 @@ inline std::uint64_t TimeSeriesReader::read_bytes(std::uint64_t nbytes,
 
 inline std::span<const float>
 TimeSeriesReader::view_samples(std::uint64_t count) {
-    if (m_sample + count > m_header.nsamples) {
+    if (count > m_header.nsamples - m_sample) {
         throw ValidationError(
             "psrio: view sample request extends past readable samples");
     }

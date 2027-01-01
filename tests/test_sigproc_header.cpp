@@ -26,7 +26,7 @@ void require_format(std::span<const std::byte> bytes, const char* fragment) {
 } // namespace
 
 TEST_CASE("library version is exposed", "[sigproc]") {
-    REQUIRE(psrio::version() == "0.7.7");
+    REQUIRE(psrio::version() == "0.8.0");
 }
 
 TEST_CASE("minimal filterbank header parses and validates",
@@ -521,4 +521,15 @@ TEST_CASE("header astronomical and physical convenience helpers",
     REQUIRE(delays[1] > 0.0);
     REQUIRE(delays[2] > delays[1]);
     REQUIRE(delays[3] > delays[2]);
+}
+
+TEST_CASE("Header keeps the number of beams", "[sigproc][header]") {
+    psrio::formats::sigproc::FilterbankHeader raw;
+    raw.nchans = 1;
+    raw.nbits  = 8;
+    CHECK(psrio::Header::from_sigproc(raw).nbeams == 0);
+    raw.nbeams        = 13;
+    const auto header = psrio::Header::from_sigproc(raw);
+    CHECK(header.nbeams == 13);
+    CHECK(header.to_sigproc().nbeams == 13);
 }
