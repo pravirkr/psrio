@@ -19,7 +19,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <hdf5.h>
@@ -123,6 +122,8 @@ struct HeaderSpec {
     bool foff_on_file        = false;
     VersionKind version_kind = VersionKind::kString;
     double version_number    = 1.25;
+    // Object headers start with "OHDR": the HDF5 1.8 file format.
+    bool signed_headers = false;
 };
 
 void write_string_attr(hid_t location,
@@ -185,8 +186,14 @@ void write_filterbank(const std::filesystem::path& path,
     if (spec.write_data) {
         REQUIRE(cube.size() == ntime * nbeams * nchans);
     }
+    const Hid access{H5Pcreate(H5P_FILE_ACCESS)};
+    REQUIRE(access.valid());
+    if (spec.signed_headers) {
+        REQUIRE(H5Pset_libver_bounds(access.get(), H5F_LIBVER_V18,
+                                     H5F_LIBVER_LATEST) >= 0);
+    }
     const Hid file{
-        H5Fcreate(path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT)};
+        H5Fcreate(path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, access.get())};
     REQUIRE(file.valid());
     write_string_attr(file.get(), "CLASS", "FILTERBANK");
     if (spec.version_kind == VersionKind::kFloat) {
@@ -699,27 +706,27 @@ TEST_CASE("Parkes filterbank round-trips through HDF5", "[hdf5][fbh5]") {
 TEST_CASE("Damaged HDF5 filterbanks throw only psrio errors", "[hdf5]") {
     const TempFile file(".h5");
     const std::vector<std::uint8_t> cube(4, 1);
-    write_filterbank(file.path(), 1, 1, 4, HeaderSpec{}, cube);
-    std::vector<char> bytes(std::filesystem::file_size(file.path()));
+    HeaderSpec spec;
+    spec.signed_headers = true;
+    write_filterbank(file.path(), 1, 1, 4, spec, cube);
+    std::string bytes(std::filesystem::file_size(file.path()), '\0');
     std::ifstream(file.path(), std::ios::binary)
         .read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 
-    std::size_t rejected = 0;
-    for (std::size_t at = 0; at < bytes.size(); at += 5U) {
+    // Only the object header signatures: HDF5 1.10 crashes on some other
+    // damage.
+    constexpr std::string_view kSignature = "OHDR";
+    std::size_t damaged_headers           = 0;
+    for (auto at = bytes.find(kSignature); at != std::string::npos;
+         at      = bytes.find(kSignature, at + 1)) {
         CAPTURE(at);
         auto damaged = bytes;
-        damaged[at] =
-            static_cast<char>(static_cast<unsigned char>(damaged[at]) ^ 0xFFU);
+        damaged[at]  = 'X';
         std::ofstream(file.path(), std::ios::binary)
             .write(damaged.data(),
                    static_cast<std::streamsize>(damaged.size()));
-        try {
-            const FilterbankFile reader(file.path());
-        } catch (const psrio::Error&) {
-            ++rejected;
-        } catch (const std::exception& error) {
-            FAIL_CHECK(error.what());
-        }
+        CHECK_THROWS_AS(FilterbankFile(file.path()), psrio::Error);
+        ++damaged_headers;
     }
-    CHECK(rejected > 0U);
+    CHECK(damaged_headers >= 2U);
 }
